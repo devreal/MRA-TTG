@@ -66,8 +66,16 @@ namespace mra {
       SHARED T* workspace;
       SHARED size_type j;
       const size_type K2NDIM = std::pow(K, NDIM);
+      // the j of this position, searched for by the first warp (the team lead is in it)
+      size_type found_j = 0;
+#ifdef HAVE_DEVICE_ARCH
+      if (thread_id() < MRA_WARP_SIZE)
+#endif
+      {
+        found_j = find_nth_nonzero_warp(N, pos, out_view);
+      }
       if (is_team_lead()) {
-        j = find_nth_nonzero(N, pos, out_view);
+        j = found_j;
         T* block_tmp = &tmp[tmp_slot*multiply_broadcast_tmp_size<NDIM>(K)];
         acube = DenseTensorView<T, NDIM>(&block_tmp[0], K, K, K);
         bcube = DenseTensorView<T, NDIM>(&block_tmp[K2NDIM], K, K, K);

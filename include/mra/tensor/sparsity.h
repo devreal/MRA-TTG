@@ -1,6 +1,8 @@
 #ifndef MRA_TENSOR_SPARSITY_H
 #define MRA_TENSOR_SPARSITY_H
 
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -670,24 +672,91 @@ namespace mra {
       return count;
     }
 
+  private:
+
+    /* the number of values of one entry of the sparse dimension (the product of dimensions 1:NDIM-1) */
+    SCOPE std::size_t entry_size() const {
+      std::size_t data_size = static_cast<const Derived*>(this)->dim(1);
+      auto dims = static_cast<const Derived*>(this)->dims();
+      for (std::size_t d = 2; d < static_cast<const Derived*>(this)->ndim(); ++d) {
+        data_size *= dims[d];
+      }
+      return data_size;
+    }
+
+    /* the ALLOCATED bit of each of the eight sparsity bytes of a word */
+    static constexpr std::uint64_t allocated_bits = 0x0202020202020202ull;
+    static_assert(static_cast<unsigned>(detail::SparsityState::ALLOCATED) == 0x02);
+
+    /* whether the sparsity bytes can be read as 8-byte words: they start the storage, which is
+     * aligned for value_type, and are padded to a multiple of sizeof(value_type) */
+    static constexpr bool word_scan = alignof(value_type) >= 8 && sizeof(value_type) % 8 == 0;
+
+    /* the k'th 8-byte word of the sparsity bytes */
+    SCOPE std::uint64_t sparsity_word(std::size_t k) const {
+#if defined(HAVE_DEVICE_ARCH) && (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__))
+      return reinterpret_cast<const std::uint64_t*>(sparsity_data())[k];
+#else
+      std::uint64_t w;
+      std::memcpy(&w, reinterpret_cast<const unsigned char*>(sparsity_data()) + 8*k, 8);
+      return w;
+#endif
+    }
+
+    SCOPE static std::size_t popcount64(std::uint64_t w) {
+#if defined(HAVE_DEVICE_ARCH) && (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__))
+      return __popcll(w);
+#else
+      return __builtin_popcountll(w);
+#endif
+    }
+
+  public:
+
+    /**
+     * The number of allocated entries before the i'th entry of the sparse dimension.
+     * Serial, eight entries per step where the sparsity bytes can be read as words.
+     */
+    SCOPE std::size_t count_allocated_before(std::size_t i) const {
+      std::size_t n = 0, j = 0;
+      if constexpr (word_scan) {
+        for (; j + 8 <= i; j += 8) n += popcount64(sparsity_word(j/8) & allocated_bits);
+      }
+      for (; j < i; ++j) n += is_allocated(j) ? 1 : 0;
+      return n;
+    }
+
     /**
      * Returns the offset in the data portion corresponding to the i'th element.
      */
     SCOPE std::size_t offset_of(std::size_t i) const {
-      std::size_t offset = 0;
-      /* count the size of each non-zero tensor in the 1:NDIM-1 dimensions */
-      std::size_t data_size = static_cast<const Derived*>(this)->dim(1);
-      auto dims = static_cast<const Derived*>(this)->dims();
-      for (std::size_t i = 2; i < static_cast<const Derived*>(this)->ndim(); ++i) {
-        data_size *= dims[i];
-      }
-      for (std::size_t j = 0; j < i; ++j) {
-        if (is_allocated(j)) {
-          offset += data_size;
-        }
-      }
-      return offset;
+      return count_allocated_before(i) * entry_size();
     }
+
+#if defined(HAVE_DEVICE_ARCH)
+    /**
+     * Same as offset_of, computed cooperatively by the calling warp (all existing lanes of it
+     * must call it, all get the result; see find_nth_pred_warp): each lane counts one word of
+     * eight sparsity bytes per step, so a step covers 256 entries instead of one.
+     */
+    DEVSCOPE std::size_t offset_of_warp(std::size_t i) const {
+      if constexpr (!word_scan) {
+        return offset_of(i);
+      } else {
+        const detail::ScanWarp sw;
+        const std::size_t words = i / 8;
+        std::size_t n = 0;
+        for (std::size_t base = 0; base < words; base += sw.nlanes) {
+          const std::size_t k = base + sw.lane;
+          const unsigned c = (k < words) ? unsigned(popcount64(sparsity_word(k) & allocated_bits)) : 0u; // 0..8
+          /* the sum of c over the lanes, one bit plane at a time */
+          for (unsigned b = 0; b < 4; ++b) n += detail::ScanWarp::popc(sw.ballot((c >> b) & 1u)) << b;
+        }
+        for (std::size_t j = 8*words; j < i; ++j) n += is_allocated(j) ? 1 : 0; // the tail, by every lane
+        return n * entry_size();
+      }
+    }
+#endif // HAVE_DEVICE_ARCH
 
 
     void apply_sparsity(const SparseArrayBase& s) {

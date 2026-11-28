@@ -513,10 +513,18 @@ namespace mra {
       SHARED DenseTensorView<const T, NDIM> node_left_view, node_center_view, node_right_view;
       SHARED Key<NDIM> left, center, right;
       SHARED size_type blockid;
+      // the blockid of this position, searched for by the first warp (the team lead is in it)
+      size_type found_blockid = 0;
+#ifdef HAVE_DEVICE_ARCH
+      if (thread_id() < MRA_WARP_SIZE)
+#endif
+      {
+        found_blockid = find_nth_nonzero_warp(N, pos, deriv);
+      }
       if (is_team_lead()) {
         // deriv has exactly n_nonzero non-zero entries, so this always
         // finds a valid function id -- see submit_derivative_kernel.
-        blockid = find_nth_nonzero(N, pos, deriv);
+        blockid = found_blockid;
         /* a function's coefficients are in the node itself or else in the inherited node */
         node_left_view = node_left(blockid);
         if (node_left_view.data() == nullptr) node_left_view = inh_left(blockid);

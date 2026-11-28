@@ -113,12 +113,20 @@ namespace mra {
        * harmless) for functions that DO reach here -- e.g. the initial_level
        * check, which the host does not pre-evaluate per function. */
       for (size_type pos = blockIdx.x; pos < n_nonzero; pos += gridDim.x) {
+        // the fnid of this position, searched for by the first warp (the team lead is in it)
+        size_type found_fnid = 0;
+#ifdef HAVE_DEVICE_ARCH
+        if (thread_id() < MRA_WARP_SIZE)
+#endif
+        {
+          found_fnid = find_nth_nonzero_warp(N, pos, coeffs_view);
+        }
         if (is_team_lead()) {
           // coeffs_view has exactly n_nonzero non-zero entries, so this
           // always finds a valid function id -- see submit_fcoeffs_kernel.
           // The sparsity must not change while the blocks run: the functions
           // that are not leafs are zeroed afterwards (fcoeffs_sparsity_kernel).
-          fnid = find_nth_nonzero(N, pos, coeffs_view);
+          fnid = found_fnid;
 
           const size_type K2NDIM    = std::pow(K, NDIM);
           const size_type TWOK2NDIM = std::pow(2*K, NDIM);

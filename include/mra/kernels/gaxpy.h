@@ -54,10 +54,18 @@ namespace mra {
       SHARED DenseTensorView<const T, NDIM> nodeA, nodeB;
       SHARED DenseTensorView<T, NDIM> nodeR;
       SHARED size_type blockid;
+      // the blockid of this position, searched for by the first warp (the team lead is in it)
+      size_type found_blockid = 0;
+#ifdef HAVE_DEVICE_ARCH
+      if (thread_id() < MRA_WARP_SIZE)
+#endif
+      {
+        found_blockid = find_nth_nonzero_warp(N, pos, nodeR_view);
+      }
       if (is_team_lead()) {
         // nodeR_view has exactly n_nonzero non-zero entries, so this
         // always finds a valid function id -- see submit_gaxpy_kernel.
-        blockid = find_nth_nonzero(N, pos, nodeR_view);
+        blockid = found_blockid;
         nodeA = nodeA_view(blockid);
         nodeB = nodeB_view(blockid);
         nodeR = nodeR_view(blockid);

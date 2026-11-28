@@ -168,7 +168,7 @@ namespace mra {
       const T* ua,
       const T* ub,
       T* t,
-      concepts::TensorViewArray<NDIM+1, Key<NDIM>::num_children()> auto& out_arr,
+      auto* child_v,       // the product of each child (see multiply_compressed_process_one)
       const concepts::TensorView<2> auto& phi,
       const concepts::TensorView<2> auto& phibar,
       bool square,
@@ -198,7 +198,7 @@ namespace mra {
             transform_warp<T, NDIM, TransformEpilogue::Scale>(K, ua + off, K2, K2*K2, pf, values, s1, W);
             transform_warp<T, NDIM, TransformEpilogue::Mul>(K, ub + off, K2, K2*K2, pf, values, s1, W);
           }
-          T* dst = out_arr[c](w.j).data();
+          T* dst = child_v[c].data();
           transform_warp<T, NDIM, TransformEpilogue::Scale>(K, values, K, K*K, pb, dst, s2, W);
         }
       }
@@ -239,6 +239,15 @@ namespace mra {
       SHARED DenseTensorView<const T, NDIM> da, db, sa_in, sb_in, ca, cb;
       SHARED DenseTensorView<T, NDIM> t, ua, ub, sa, sb, acube, bcube, dst;
       SHARED T* workspace;
+      using out_sub_t = std::remove_cvref_t<decltype(out_arr[0](size_type(0)))>;
+      using res_sub_t = std::remove_cvref_t<decltype(result(size_type(0)))>;
+      /* the item's entries of the output views, found once per item by the first warp
+       * (indexing a sparse view counts the allocated entries before the function, see
+       * offset_of): of each child the product (MULC_LEAF) or the first factor passed down
+       * (MULC_PASS), and the second factor passed down */
+      SHARED out_sub_t child_v[Key<NDIM>::num_children()];
+      SHARED out_sub_t child_b[Key<NDIM>::num_children()];
+      SHARED res_sub_t res_v;
       const size_type K2NDIM = std::pow(K, NDIM);
       const size_type TWOK2NDIM = std::pow(2*K, NDIM);
       if (is_team_lead()) {
@@ -252,20 +261,41 @@ namespace mra {
         sb    = DenseTensorView<T, NDIM>(&block_tmp[4*TWOK2NDIM + 1*K2NDIM], K, K, K);
         acube = DenseTensorView<T, NDIM>(&block_tmp[4*TWOK2NDIM + 2*K2NDIM], K, K, K);
         bcube = DenseTensorView<T, NDIM>(&block_tmp[4*TWOK2NDIM + 3*K2NDIM], K, K, K);
+      }
+#ifdef HAVE_DEVICE_ARCH
+      if (thread_id() < MRA_WARP_SIZE)
+#endif
+      {
+        const MulCompressedWork<NDIM> wl = work[pos]; // the same in every lane: uniform branches
+        const bool lead = is_team_lead();
         /* wavelet coefficients only where the factor's tree continues below the node */
-        if (w.a_inner) da = a_node(w.ia);
-        else           da = DenseTensorView<const T, NDIM>(nullptr, 2*K, 2*K, 2*K);
-        sa_in = s_in(w.ia);
+        if (wl.a_inner) { auto v = view_at_warp(a_node, wl.ia); if (lead) da = std::move(v); }
+        else if (lead)  da = DenseTensorView<const T, NDIM>(nullptr, 2*K, 2*K, 2*K);
+        { auto v = view_at_warp(s_in, wl.ia); if (lead) sa_in = std::move(v); }
         if (!square) {
-          if (w.b_inner) db = b_node(w.j);
-          else           db = DenseTensorView<const T, NDIM>(nullptr, 2*K, 2*K, 2*K);
-          sb_in = s_in(NA + w.j);
+          if (wl.b_inner) { auto v = view_at_warp(b_node, wl.j); if (lead) db = std::move(v); }
+          else if (lead)  db = DenseTensorView<const T, NDIM>(nullptr, 2*K, 2*K, 2*K);
+          { auto v = view_at_warp(s_in, NA + wl.j); if (lead) sb_in = std::move(v); }
+        }
+        if (wl.type == 0) {
+          auto v = view_at_warp(result, wl.j);
+          if (lead) res_v = std::move(v);
+        } else {
+          for (size_type c = 0; c < Key<NDIM>::num_children(); ++c) {
+            if (wl.child[c] == MULC_LEAF) {
+              auto v = view_at_warp(out_arr[c], wl.j);
+              if (lead) child_v[c] = std::move(v);
+            } else if (wl.child[c] == MULC_PASS) {
+              if (wl.write_a) { auto v = view_at_warp(out_arr[c], wl.ia); if (lead) child_v[c] = std::move(v); }
+              if (!square) { auto v = view_at_warp(out_arr[c], NA + wl.j); if (lead) child_b[c] = std::move(v); }
+            }
+          }
         }
       }
       SYNCTHREADS();
       if (w.type == 0) {
         /* the product ends here */
-        if (is_team_lead()) dst = result(w.j);
+        if (is_team_lead()) dst = res_sub_t(res_v);
         SYNCTHREADS();
         multiply_compressed_product<T, NDIM>(D, key, sa_in, sb_in, square, acube, bcube, dst,
                                              phibar, phi, quad_x, K, workspace);
@@ -276,7 +306,7 @@ namespace mra {
 #ifdef MRA_HAVE_TRANSFORM_DMMA
         if constexpr (NDIM == 3 && std::is_same_v<T, double>) {
           if (accel::mma::transform_warp_available<T, NDIM>(K)) {
-            multiply_compressed_leaf_children_warp<T, NDIM>(D, key, w, ua.data(), ub.data(), t.data(), out_arr,
+            multiply_compressed_leaf_children_warp<T, NDIM>(D, key, w, ua.data(), ub.data(), t.data(), child_v,
                                                             phi, phibar, square, K);
             leaves_done = true;
           }
@@ -286,7 +316,7 @@ namespace mra {
           const auto child_slice = get_child_slice<NDIM>(key, K, c);
           if (w.child[c] == MULC_LEAF && !leaves_done) {
             if (is_team_lead()) {
-              dst = out_arr[c](w.j);
+              dst = out_sub_t(child_v[c]);
               ca = DenseTensorView<const T, NDIM>(sa.data(), K, K, K);
               cb = DenseTensorView<const T, NDIM>(sb.data(), K, K, K);
             }
@@ -298,13 +328,13 @@ namespace mra {
                                                  phibar, phi, quad_x, K, workspace);
           } else if (w.child[c] == MULC_PASS) {
             if (w.write_a) {
-              if (is_team_lead()) dst = out_arr[c](w.ia);
+              if (is_team_lead()) dst = out_sub_t(child_v[c]);
               SYNCTHREADS();
               dst = ua(child_slice);
               SYNCTHREADS();
             }
             if (!square) {
-              if (is_team_lead()) dst = out_arr[c](NA + w.j);
+              if (is_team_lead()) dst = out_sub_t(child_b[c]);
               SYNCTHREADS();
               dst = ub(child_slice);
               SYNCTHREADS();

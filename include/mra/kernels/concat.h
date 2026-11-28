@@ -37,8 +37,16 @@ namespace mra {
       SHARED DenseTensorView<const T, NDIM> in;
       SHARED DenseTensorView<T, NDIM> out;
       SHARED size_type j;
+      // the j of this position, searched for by the first warp (the team lead is in it)
+      size_type found_j = 0;
+#ifdef HAVE_DEVICE_ARCH
+      if (thread_id() < MRA_WARP_SIZE)
+#endif
+      {
+        found_j = find_nth_nonzero_warp(N, pos, out_view);
+      }
       if (is_team_lead()) {
-        j = find_nth_nonzero(N, pos, out_view);
+        j = found_j;
         in = (j < NA) ? a(j) : b(j - NA);
         out = out_view(j);
       }

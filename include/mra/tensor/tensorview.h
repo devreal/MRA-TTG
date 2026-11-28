@@ -779,6 +779,60 @@ namespace mra {
       return const_subview_type<T, ndim>(&(this->data()[offset]), dims);
     }
 
+    /**
+     * Same as the const operator()(idx0), for a caller that knows how many entries before
+     * idx0 are allocated (n_before, e.g. counted while visiting the entries in order): a
+     * sparse view then needs no count of its own (see offset_of).
+     */
+    SCOPE const_subview_type<T, NDIM-1> at_allocated(size_type idx0, size_type n_before) const requires(NDIM > 1) {
+      auto dims = m_dims.subdims(Int<1>{});
+      if (this->m_ptr == nullptr || this->is_zero(idx0)) {
+        return const_subview_type<T, NDIM-1>(nullptr, dims);
+      }
+      size_type offset;
+      if constexpr (is_sparse()) {
+        offset = n_before * dims.product();
+      } else {
+        offset = offset_impl<0>(idx0);
+      }
+      return const_subview_type<T, NDIM-1>(&(this->data()[offset]), dims);
+    }
+
+#if defined(HAVE_DEVICE_ARCH)
+    /**
+     * Same as operator()(idx0), computed cooperatively by the calling warp: all existing
+     * lanes of the warp must call it and all of them get the view. On a sparse view the
+     * offset of entry idx0 is counted by offset_of_warp (O(idx0/256) steps) rather than
+     * serially by offset_of (O(idx0)).
+     */
+    /* non-const: the storage of an allocated entry even if it is zero, to be written */
+    DEVSCOPE subview_type<T, NDIM-1> at_warp(size_type idx0) requires(NDIM > 1 && !std::is_const_v<T>) {
+      auto dims = m_dims.subdims(Int<1>{});
+      if (this->m_ptr == nullptr || (is_sparse() && !this->is_allocated(idx0))) {
+        return subview_type<T, NDIM-1>(nullptr, dims);
+      }
+      return subview_type<T, NDIM-1>(&(this->data()[warp_offset(idx0)]), dims);
+    }
+
+    DEVSCOPE const_subview_type<T, NDIM-1> at_warp(size_type idx0) const requires(NDIM > 1) {
+      auto dims = m_dims.subdims(Int<1>{});
+      if (this->m_ptr == nullptr || this->is_zero(idx0)) {
+        return const_subview_type<T, NDIM-1>(nullptr, dims);
+      }
+      return const_subview_type<T, NDIM-1>(&(this->data()[warp_offset(idx0)]), dims);
+    }
+
+  private:
+    DEVSCOPE size_type warp_offset(size_type idx0) const {
+      if constexpr (is_sparse()) {
+        return this->offset_of_warp(idx0);
+      } else {
+        return offset_impl<0>(idx0);
+      }
+    }
+  public:
+#endif // HAVE_DEVICE_ARCH
+
     SCOPE std::array<Slice, ndim()> slices() const {
       std::array<Slice, ndim()> res;
       for (int d = 0; d < ndim(); ++d) {
@@ -993,6 +1047,18 @@ namespace mra {
     }
     return TensorView<value_type, T::ndim(), DenseViewBase, dims_type>(t.data(), make_dims<T::ndim()>(dims...));
   }
+
+  /**
+   * view(idx0), computed cooperatively by the calling warp on the device (see
+   * TensorView::at_warp: all existing lanes of the warp call it and get the view),
+   * serially on the host.
+   */
+  template<typename V>
+#if defined(HAVE_DEVICE_ARCH)
+  DEVSCOPE auto view_at_warp(V& view, size_type idx0) { return view.at_warp(idx0); }
+#else
+  SCOPE auto view_at_warp(V& view, size_type idx0) { return view(idx0); }
+#endif
 
 } // namespace mra
 

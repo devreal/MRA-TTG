@@ -138,10 +138,18 @@ namespace mra {
       SHARED size_type fnid;
 
       for (size_type pos = blockIdx.x; pos < n_nonzero; pos += gridDim.x) {
+        // the fnid of this position, searched for by the first warp (the team lead is in it)
+        size_type found_fnid = 0;
+#ifdef HAVE_DEVICE_ARCH
+        if (thread_id() < MRA_WARP_SIZE)
+#endif
+        {
+          found_fnid = find_nth_nonzero_warp(N, pos, nodeR_view);
+        }
         if (is_team_lead()) {
           // nodeR_view has exactly n_nonzero non-zero entries, so this
           // always finds a valid function id -- see submit_multiply_kernel.
-          fnid = find_nth_nonzero(N, pos, nodeR_view);
+          fnid = found_fnid;
           const size_type K2NDIM = std::pow(K, NDIM);
           const size_type TWO2NDIM = std::pow(2, NDIM);
           const size_type TWOK2NDIM = std::pow(2*K, NDIM);

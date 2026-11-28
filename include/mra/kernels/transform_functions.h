@@ -40,17 +40,29 @@ namespace mra {
       SHARED DenseTensorView<T, NDIM> out;
       SHARED size_type j;
       SHARED bool skip;
-      if (is_team_lead()) {
+      // the j of this position and its output, found by the first warp (the team lead is in it)
+#ifdef HAVE_DEVICE_ARCH
+      if (thread_id() < MRA_WARP_SIZE)
+#endif
+      {
         // out_view has exactly n_nonzero non-zero entries
-        j = find_nth_nonzero(M, pos, out_view);
-        out = out_view(j);
+        const size_type found_j = find_nth_nonzero_warp(M, pos, out_view);
+        auto o = view_at_warp(out_view, found_j);
+        if (is_team_lead()) {
+          j = found_j;
+          out = std::move(o);
+        }
       }
       SYNCTHREADS();
       foreach_idx(out, [&](size_type k) { out[k] = T(0); });
+      /* the allocated inputs before i, counted by the team lead while visiting them in
+       * order, so that it need not count them for each input (see offset_of) */
+      size_type n_before = 0;
       for (size_type i = 0; i < N; ++i) {
         if (is_team_lead()) {
           skip = in_view.is_zero(i) || U[i*M + j] == T(0);
-          if (!skip) in = in_view(i);
+          if (!skip) in = in_view.at_allocated(i, n_before);
+          if (in_view.is_allocated(i)) ++n_before;
         }
         SYNCTHREADS();
         if (!skip) {

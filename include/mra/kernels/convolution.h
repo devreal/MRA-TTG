@@ -1219,9 +1219,13 @@ namespace mra{
       size_type num_members,
       size_type total)
     {
+      using out_view_t = std::remove_cvref_t<decltype(args[0].out(size_type(0)))>;
       SHARED size_type member;
-      SHARED size_type local_pos;
       SHARED size_type fnid;
+      /* the views of the item's function, found once per item by the first warp: indexing
+       * a sparse view counts the allocated entries before the function (see offset_of) */
+      SHARED out_view_t out_s;
+      SHARED const T* src_ptrs[conv_sum_max_srcs];
       for (size_type pos = blockIdx.x; pos < total; pos += gridDim.x) {
 #ifdef HAVE_DEVICE_ARCH
         if (thread_id() < MRA_WARP_SIZE)
@@ -1229,30 +1233,30 @@ namespace mra{
         {
           size_type lp;
           const size_type m = find_member_for_pos_warp(member_offsets, num_members, pos, &lp);
+          const auto& marg = args[m];
+          const size_type f = find_nth_allocated_warp(marg.n, lp, marg.out);
+          auto o = view_at_warp(args[m].out, f);
+          for (size_type j = 0; j < marg.nsrcs; ++j) {
+            const T* p = view_at_warp(marg.srcs[j], f).data(); // marg is const: nullptr if zero
+            if (is_team_lead()) src_ptrs[j] = p;
+          }
           if (is_team_lead()) {
             member = m;
-            local_pos = lp;
+            fnid = f;
+            out_s = std::move(o);
           }
         }
         SYNCTHREADS();
         auto& arg = args[member];
-#ifdef HAVE_DEVICE_ARCH
-        if (thread_id() < MRA_WARP_SIZE)
-#endif
-        {
-          const size_type f = find_nth_allocated_warp(arg.n, local_pos, arg.out);
-          if (is_team_lead()) fnid = f;
-        }
-        SYNCTHREADS();
         const size_type i = fnid;
-        auto out = arg.out(i);
+        auto out = out_s;
         T* out_ptr = out.data();
         const size_type size = out.size();
         for (size_type e = thread_id(); e < size; e += block_size()) {
           T sum = T(0);
           for (size_type j = 0; j < arg.nsrcs; ++j) {
-            const auto& src = arg.srcs[j];
-            if (!src.is_zero(i)) sum += src(i).data()[e];
+            const T* src = src_ptrs[j];
+            if (src != nullptr) sum += src[e];
           }
           out_ptr[e] = arg.accumulate ? out_ptr[e] + sum : sum;
         }
