@@ -129,6 +129,8 @@ namespace mra::detail {
       std::atomic<std::int64_t> bytes{0}, peak_bytes{0}, regions{0}, peak_regions{0};
       std::atomic<std::int64_t> zone_allocs{0}, malloc_allocs{0}, malloc_bytes{0}, failures{0};
       std::atomic<std::int64_t> grows{0};
+      // requests served from / missed by the per-stream scratch (see stream_scratch)
+      std::atomic<std::int64_t> stream_hits{0}, stream_misses{0};
     };
 
     static int level() {
@@ -185,18 +187,20 @@ namespace mra::detail {
       std::fprintf(stderr, "[%d] MRA-TTG device regions (%s): now %.1f MB, peak %.1f MB\n",
                    ttg::default_execution_context().rank(), when, total.load() / 1048576.0,
                    peak_total.load() / 1048576.0);
-      std::fprintf(stderr, "[%d]   %-3s %10s %10s %7s %7s %7s %7s %10s %5s %6s  %s\n",
+      std::fprintf(stderr, "[%d]   %-3s %10s %10s %7s %7s %7s %7s %10s %5s %6s %9s %7s  %s\n",
                    ttg::default_execution_context().rank(), "dev", "now MB", "peak MB",
-                   "regions", "peak", "zone", "malloc", "malloc MB", "fail", "grows", "pool");
+                   "regions", "peak", "zone", "malloc", "malloc MB", "fail", "grows",
+                   "stream", "smiss", "pool");
       for (auto& e : entries) {
-        std::fprintf(stderr, "[%d] %c %-3d %10.1f %10.1f %7lld %7lld %7lld %7lld %10.1f %5lld %6lld  %s\n",
+        std::fprintf(stderr, "[%d] %c %-3d %10.1f %10.1f %7lld %7lld %7lld %7lld %10.1f %5lld %6lld %9lld %7lld  %s\n",
                      ttg::default_execution_context().rank(), e.get() == highlight ? '*' : ' ',
                      e->device,
                      e->bytes.load() / 1048576.0, e->peak_bytes.load() / 1048576.0,
                      (long long)e->regions.load(), (long long)e->peak_regions.load(),
                      (long long)e->zone_allocs.load(), (long long)e->malloc_allocs.load(),
                      e->malloc_bytes.load() / 1048576.0, (long long)e->failures.load(),
-                     (long long)e->grows.load(), e->name.c_str());
+                     (long long)e->grows.load(), (long long)e->stream_hits.load(),
+                     (long long)e->stream_misses.load(), e->name.c_str());
       }
     }
 
@@ -583,6 +587,44 @@ namespace mra::detail {
    * their lifetime to that specific family's batches instead.
    */
   /**
+   * Whether batched kernels take their per-block scratch and their packed arguments from
+   * the region TTG keeps for the submitting stream (ttg::device::scratch()) instead of
+   * device regions of their own slot. Work on one stream runs in order, so one region per
+   * stream serves every kernel family; the slot regions remain the fallback for a request
+   * that does not fit yet. MRA_TTG_STREAM_SCRATCH=0 disables it.
+   */
+  inline bool use_stream_scratch() {
+    static const bool use = [] {
+      const char* v = std::getenv("MRA_TTG_STREAM_SCRATCH");
+      return v == nullptr || std::string(v) != "0";
+    }();
+    return use;
+  }
+
+  /**
+   * `bytes` of the calling device task's stream scratch, or nullptr. The memory is only
+   * valid for work queued on ttg::device::current_stream() before the task suspends. On a
+   * miss inside a device task, reserves what this submission needed so far (including
+   * earlier requests of it), so that later submissions on the device's streams fit.
+   */
+  inline void* stream_scratch(int device_id, std::size_t bytes, DeviceRegionStats::entry_t* stats) {
+    if (!use_stream_scratch() || !ttg::device::current_device().is_device()) return nullptr;
+    auto& sc = ttg::device::scratch();
+    void* p = sc.allocate_bytes(bytes);
+    if (p == nullptr) {
+      // with headroom, rounded to MiB: request sizes vary from launch to launch, and every
+      // increase regrows each stream's region once
+      const std::size_t mib = std::size_t(1) << 20;
+      const std::size_t want = sc.requested() + sc.requested() / 4;
+      ttg::device::reserve_scratch(device_id, (want + mib - 1) / mib * mib);
+      if (stats) stats->stream_misses.fetch_add(1, std::memory_order_relaxed);
+    } else if (stats) {
+      stats->stream_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    return p;
+  }
+
+  /**
    * Whether a GroupedBatchPool slot is returned to its pool once the stream work of the
    * submitting device task completed, as the device scheduler observes it
    * (ttg_parsec::detail::defer_to_stream_completion: where ttg::device::wait() completes,
@@ -794,6 +836,9 @@ namespace mra::detail {
     // as slot.args/slot.offsets being mutated without extra locking elsewhere.
     template <typename ElemT>
     ElemT* ensure_scratch(slot_t& s, std::size_t num_elems) {
+      if (void* p = stream_scratch(device_id, num_elems * sizeof(ElemT), scratch_stats)) {
+        return static_cast<ElemT*>(p);
+      }
       if (s.dev_scratch.empty() || num_elems * sizeof(ElemT) > s.dev_scratch_bytes) {
         if (!s.dev_scratch.empty()) scratch_stats->grows.fetch_add(1, std::memory_order_relaxed);
         s.dev_scratch_bytes = num_elems * sizeof(ElemT);
@@ -909,6 +954,8 @@ namespace mra::detail {
     }
 
     int device_id;
+    DeviceRegionStats::entry_t* scratch_stats;
+    DeviceRegionStats::entry_t* packed_stats;
 
    private:
     /* defer_to_stream_completion callback: the slot's submission completed */
@@ -952,8 +999,6 @@ namespace mra::detail {
 
     std::mutex mtx;
     std::vector<std::unique_ptr<slot_t>> slots;
-    DeviceRegionStats::entry_t* scratch_stats;
-    DeviceRegionStats::entry_t* packed_stats;
   };
 
   /**
@@ -1139,7 +1184,15 @@ namespace mra::detail {
     }
 
     if (slot.packed.size() < total) slot.packed.resize(total + total/4); // keeps the staged bytes
-    slot.dev_packed.grow(device_id, slot.packed.size());
+    // the stream's scratch only if the copy and the kernels reading it go to the submitting stream
+    unsigned char* dev = nullptr;
+    if (total > 0 && stream == ttg::device::detail::current_stream_ts) {
+      dev = static_cast<unsigned char*>(stream_scratch(device_id, total, slot.owner ? slot.owner->packed_stats : nullptr));
+    }
+    if (dev == nullptr) {
+      slot.dev_packed.grow(device_id, slot.packed.size());
+      dev = slot.dev_packed.get();
+    }
 
     unsigned char* h = slot.packed.data();
     std::memcpy(h + args_off, slot.args.data(), args_bytes);
@@ -1164,7 +1217,6 @@ namespace mra::detail {
       descs[d++] = GroupedCopyDesc{slot.extra_dsts[k], offset, static_cast<std::uint32_t>(size)};
     }
 
-    unsigned char* dev = slot.dev_packed.get();
     slot.dev_args = reinterpret_cast<Arg*>(dev + args_off);
     slot.dev_offsets = reinterpret_cast<size_type*>(dev + offsets_off);
     slot.dev_src = dev; // the staged bytes, and the base of the descriptors' offsets
