@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -21,9 +22,13 @@
 #include "mra/tensor/functionnode.h"
 #include "mra/tensor/combinednode.h"
 #include "mra/kernels/multiply_compressed.h"
+#include "mra/kernels/norm.h"
+#include "mra/ops/functions.h"
+#include "mra/tasks/norm.h"
 
 #include <ttg/serialization/backends.h>
 #include <ttg/serialization/std/array.h>
+#include <ttg/serialization/std/vector.h>
 
 /**
  * Products of functions given in compressed form, without reconstructing them
@@ -46,7 +51,10 @@
  * The tree of the product is the union of the trees of the factors: where one
  * factor ends and the other continues, the scaling coefficients of the one that
  * ended are unfiltered with d = 0, which represents the same polynomial exactly.
- * No screening is applied, so the result is today's leaf product (tol = 0).
+ * Without screening, the result is the leaf product (tol = 0). With screening
+ * (MultiplyScreening, single-level tasks only), the product of a function ends at
+ * the first key where the terms that refining further would add are estimated
+ * below the truncation tolerance there, as in madness::mul_sparse.
  *
  * Inputs must be standard compressed form (not non-standard) with a compressed
  * node at every key where some function of the set has children, as produced
@@ -54,6 +62,25 @@
  */
 
 namespace mra {
+
+  /**
+   * Screening of make_multiply_compressed, as madness::FunctionImpl::mulXXveca does it:
+   * the product a_ia * b_j ends at a key (its scaling coefficients there are multiplied)
+   * once
+   *     ||b_j|| ||d a_ia|| + ||a_ia|| ||d b_j|| + ||d a_ia|| ||d b_j|| <= truncate_tol(key)
+   * where ||f|| is the norm of f in the box of the key (madness: norm_tree) and ||d f|| the
+   * norm of its difference coefficients at and below the key (dnorm_tree), zero where f's
+   * tree ended. truncate_tol is mra::truncate_tol(key, thresh, cell_min_width,
+   * truncate_mode); madness::mul_sparse(tol) uses thresh = tol * MUL_SCREENING_SAFETY.
+   * thresh = 0: no screening.
+   */
+  template <typename T>
+  struct MultiplyScreening {
+    T thresh = T(0);
+    int truncate_mode = 0;
+    T cell_min_width = T(1);
+    bool enabled() const { return thresh > T(0); }
+  };
 
   namespace detail {
 
@@ -77,6 +104,9 @@ namespace mra {
       std::array<bool, num_children> task{};      // the child has a task
       std::array<bool, num_children> a_node_at{}; // the first factor has a compressed node at the child
       std::array<bool, num_children> b_node_at{};
+      /* screening: the child has a task only to take the nodes of the factors there, no
+       * product continues into it (see plan_multiply_compressed_layout) */
+      std::array<bool, num_children> drain{};
       std::vector<MulCompressedWork<NDIM>> work;
     };
 
@@ -92,6 +122,8 @@ namespace mra {
       std::array<bool, num_children> task{};      // the child has a task
       std::array<bool, num_children> a_node_at{}; // the first factor has a compressed node at the child
       std::array<bool, num_children> b_node_at{};
+      std::array<bool, num_children> drain{};
+      bool has_result = true;   // the product node of the key: some function is not Invalid there
       std::vector<MulCompressedWork<NDIM>> work;
     };
 
@@ -102,6 +134,15 @@ namespace mra {
      * above, Invalid where it is not needed. The scaling coefficients passed down to
      * the key (s_in of the kernel) are laid out the same way. NA is 1 (one function
      * times N) or N (elementwise).
+     *
+     * With screening (MultiplyScreening), the product of function j ends at the key where
+     * screened[j] is set (empty: none), as madness::FunctionImpl::mulXXveca multiplies the
+     * scaling coefficients of a box once the neglected terms are small enough: it is a leaf
+     * of the product here, computed from the scaling coefficients of both factors at the key.
+     * Every node of the factors must still be taken by a task, so the children with a task
+     * are those where a factor has a node, as its tree says (the child-leaf flags of its
+     * node at the key), not only those where the product continues; a child where no product
+     * continues gets a task only to take the factors' nodes (drain).
      */
     template <typename T, Dimension NDIM, typename StatusFn>
     MulCompressedLayout<NDIM> plan_multiply_compressed_layout(
@@ -109,7 +150,9 @@ namespace mra {
       size_type N,
       const FunctionsCompressedNode<T, NDIM>& a_node,
       const FunctionsCompressedNode<T, NDIM>* b_node,
-      StatusFn&& s_status)
+      StatusFn&& s_status,
+      bool screening = false,
+      const std::vector<char>& screened = {})
     {
       constexpr size_type num_children = Key<NDIM>::num_children();
       const bool square = (b_node == nullptr);
@@ -134,7 +177,8 @@ namespace mra {
       for (size_type j = 0; j < N; ++j) {
         const size_type ia = ia_of(j);
         if (a_status(ia) == LeafStatus::Invalid || b_status(j) == LeafStatus::Invalid) continue;
-        if (a_status(ia) == LeafStatus::Inner || b_status(j) == LeafStatus::Inner) {
+        if ((a_status(ia) == LeafStatus::Inner || b_status(j) == LeafStatus::Inner)
+            && !(!screened.empty() && screened[j])) {
           status[j] = LeafStatus::Inner;
           a_needed[ia] = 1;
           any_inner = true;
@@ -146,10 +190,23 @@ namespace mra {
       plan.result.sparsity = std::move(result_sparsity);
       plan.result.status = status;
 
+      if (screening) {
+        /* the nodes of the factors at the children, from their trees: products that end
+         * here by screening leave nodes below that a task must take */
+        for (size_type c = 0; c < num_children; ++c) {
+          for (size_type i = 0; i < NA && !plan.a_node_at[c]; ++i) plan.a_node_at[c] = !a_node.is_child_leaf(i, c);
+          if (!square) {
+            for (size_type j = 0; j < N && !plan.b_node_at[c]; ++j) plan.b_node_at[c] = !b_node->is_child_leaf(j, c);
+          }
+          plan.task[c] = plan.a_node_at[c] || plan.b_node_at[c];
+          plan.drain[c] = plan.task[c] && !any_inner;
+        }
+      }
+
       if (any_inner) {
         /* a factor sends a compressed node to a child iff some function continues there,
          * which also makes it a node of the product with a task */
-        for (size_type c = 0; c < num_children; ++c) {
+        for (size_type c = 0; c < num_children && !screening; ++c) {
           for (size_type i = 0; i < NA && !plan.a_node_at[c]; ++i) plan.a_node_at[c] = a_inner_at(i, c);
           if (!square) {
             for (size_type j = 0; j < N && !plan.b_node_at[c]; ++j) plan.b_node_at[c] = b_inner_at(j, c);
@@ -237,17 +294,30 @@ namespace mra {
       size_type N,
       const FunctionsCompressedNode<T, NDIM>& a_node,
       const FunctionsCompressedNode<T, NDIM>* b_node,
-      const FunctionsReconstructedNode<T, NDIM>& s_in)
+      const FunctionsReconstructedNode<T, NDIM>& s_in,
+      bool screening = false,
+      const std::vector<char>& screened = {})
     {
       auto layout = plan_multiply_compressed_layout<T, NDIM>(NA, N, a_node, b_node,
-                                                             [&](size_type m) { return s_in.leaf_status(m); });
+                                                             [&](size_type m) { return s_in.leaf_status(m); },
+                                                             screening, screened);
       MulCompressedPlan<T, NDIM> plan;
-      plan.result = make_multiply_compressed_node<T, NDIM>(key, layout.result, K);
+      /* a task that only drains has no product node (no function of the product is here) */
+      plan.has_result = !screening
+                        || std::any_of(layout.result.status.begin(), layout.result.status.end(),
+                                       [](LeafStatus st) { return st != LeafStatus::Invalid; });
+      if (plan.has_result) plan.result = make_multiply_compressed_node<T, NDIM>(key, layout.result, K);
+      const size_type M = (b_node == nullptr) ? N : NA + N;
       for (size_type c = 0; c < Key<NDIM>::num_children(); ++c) {
-        if (!layout.out[c].empty()) {
+        if (layout.drain[c]) {
+          /* no coefficients, every function Invalid: the child only takes the factors' nodes */
+          plan.out[c] = FunctionsReconstructedNode<T, NDIM>(key.child_at(c), M);
+          plan.out[c].set_all_leaf(LeafStatus::Invalid);
+        } else if (!layout.out[c].empty()) {
           plan.out[c] = make_multiply_compressed_node<T, NDIM>(key.child_at(c), layout.out[c], K);
         }
       }
+      plan.drain = layout.drain;
       plan.task = layout.task;
       plan.a_node_at = layout.a_node_at;
       plan.b_node_at = layout.b_node_at;
@@ -1029,10 +1099,12 @@ namespace mra {
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsReconstructedNode<T, NDIM>> out,
     const std::string& name = "multiply_compressed",
     ProcMap procmap = {},
-    DeviceMap devicemap = {})
+    DeviceMap devicemap = {},
+    const MultiplyScreening<T>& screening = {})
   {
     if constexpr (NDIM == 3) {
-      if (get_multiply_compressed_levels() == 2) {
+      /* screening is implemented for single-level tasks only */
+      if (get_multiply_compressed_levels() == 2 && !screening.enabled()) {
         return make_multiply_compressed_2level<T, NDIM>(db, fnsA, fnsB, functiondata, K, a, b, out, name,
                                                         procmap, devicemap);
       }
@@ -1040,12 +1112,33 @@ namespace mra {
     using cnode_type = mra::FunctionsCompressedNode<T, NDIM>;
     using node_type = mra::FunctionsReconstructedNode<T, NDIM>;
     constexpr size_type num_children = mra::Key<NDIM>::num_children();
-    constexpr const int OUT = 0, S = 1, BALANCE = 2;
+    using mask_type = std::vector<char>;
+    using normsq_type = std::vector<T>;
+    constexpr const int OUT = 0, S = 1, BALANCE = 2, MASK = 3;
+    const bool screen = screening.enabled();
 
     ttg::Edge<mra::Key<NDIM>, node_type> s_e(name + "-s"), primer_e(name + "-primer");
     ttg::Edge<mra::Key<NDIM>, cnode_type> balance_a(name + "-balance_a"), balance_b(name + "-balance_b");
     /* which children get an empty compressed node of a (bits 0..7) and of b (bits 8..15) */
     ttg::Edge<mra::Key<NDIM>, int> balance_e(name + "-balance");
+    /* the products that end at the key by screening (screened[j]; empty: none). Without
+     * screening, an empty mask comes with the scaling coefficients from the parent; with
+     * it, the screen task between parent and child decides it (see screen_fn) */
+    ttg::Edge<mra::Key<NDIM>, mask_type> mask_e(name + "-mask"), primer_mask_e(name + "-primer_mask");
+    /* screening: the scaling coefficients and the mask from the screen task, the squared
+     * norms of the difference coefficients below each key of a and b (make_norm_tree), and
+     * zero norms for the empty nodes of the balance task */
+    std::optional<ttg::Edge<mra::Key<NDIM>, node_type>> s_scr_e;
+    std::optional<ttg::Edge<mra::Key<NDIM>, mask_type>> mask_scr_e;
+    std::optional<ttg::Edge<mra::Key<NDIM>, normsq_type>> dn_a_e, dn_b_e, dn_a_bal, dn_b_bal;
+    if (screen) {
+      s_scr_e.emplace(name + "-s_screened");
+      mask_scr_e.emplace(name + "-screened");
+      dn_a_e.emplace(name + "-dnorm_a");
+      dn_b_e.emplace(name + "-dnorm_b");
+      dn_a_bal.emplace(name + "-dnorm_a_balance");
+      dn_b_bal.emplace(name + "-dnorm_b_balance");
+    }
 
     /* batching is controlled process-wide (mra/misc/batch_size.h), read once here; the
      * operator data is the same for every node, so any two tasks may be batched */
@@ -1067,29 +1160,34 @@ namespace mra {
       }
     };
 
-    auto primer_fn = [fnsA, fnsB, check_sizes](const mra::Key<NDIM>& key, const cnode_type&) -> TASKTYPE {
+    auto primer_fn = [fnsA, fnsB, check_sizes, screen](const mra::Key<NDIM>& key, const cnode_type&) -> TASKTYPE {
       if (key.level() == 0) {
         const size_type NA = fnsA->num_functions(key), N = fnsB->num_functions(key);
         check_sizes(NA, N);
 #ifndef MRA_ENABLE_HOST
-        co_await ttg::device::send<0>(key, detail::multiply_compressed_root_s<T, NDIM>(key, NA + N));
+        auto sends = ttg::device::forward(
+                       ttg::device::send<0>(key, detail::multiply_compressed_root_s<T, NDIM>(key, NA + N)));
+        if (!screen) sends.push_back(ttg::device::send<1>(key, mask_type{}));
+        co_await std::move(sends);
 #else  // MRA_ENABLE_HOST
         ttg::send<0>(key, detail::multiply_compressed_root_s<T, NDIM>(key, NA + N));
+        if (!screen) ttg::send<1>(key, mask_type{});
 #endif // MRA_ENABLE_HOST
       }
     };
-    auto primer_tt = ttg::make_tt<Space>(std::move(primer_fn), ttg::edges(a), ttg::edges(primer_e), name + "-primer");
+    auto primer_tt = ttg::make_tt<Space>(std::move(primer_fn), ttg::edges(a), ttg::edges(primer_e, primer_mask_e),
+                                         name + "-primer");
 
     auto multiply_fn = [&db, &functiondata, fnsA, fnsB, K, name, check_sizes,
-                        enable_batching, batch_pool, max_functions](
+                        enable_batching, batch_pool, max_functions, screen](
                           const mra::Key<NDIM>& key, const cnode_type& anode, const cnode_type& bnode,
-                          const node_type& s_in) -> TASKTYPE {
+                          const node_type& s_in, const mask_type& screened) -> TASKTYPE {
       const size_type NA = fnsA->num_functions(key), N = fnsB->num_functions(key);
       check_sizes(NA, N);
       if (anode.is_ns() || bnode.is_ns()) {
         throw std::runtime_error(name + ": inputs must be in standard compressed form");
       }
-      auto plan = detail::plan_multiply_compressed<T, NDIM>(key, K, NA, N, anode, &bnode, s_in);
+      auto plan = detail::plan_multiply_compressed<T, NDIM>(key, K, NA, N, anode, &bnode, s_in, screen, screened);
       const size_type n_items = plan.work.size();
 
       /* scratch and work items must outlive the kernel: destroying a buffer releases its
@@ -1119,7 +1217,7 @@ namespace mra {
         if (!stage_work) input.add(work);
         for (const cnode_type* n : {&anode, &bnode}) if (!n->empty()) input.add(n->coeffs().buffer());
         if (!s_in.empty()) input.add(s_in.coeffs().buffer());
-        if (!plan.result.empty()) input.add(plan.result.coeffs().buffer());
+        if (plan.has_result && !plan.result.empty()) input.add(plan.result.coeffs().buffer());
         for (auto& o : plan.out) if (!o.empty()) input.add(o.coeffs().buffer());
         co_await ttg::device::select(input);
 #endif // MRA_ENABLE_HOST
@@ -1164,39 +1262,46 @@ namespace mra {
        * PaRSEC limits their number per task (MAX_PARAM_COUNT, including the inputs); this
        * keeps the task at 13 (3 inputs, the result, 8 children and the mask) */
       int balance = 0;
+      /* the children with a task: they receive the scaling coefficients (and, without
+       * screening, an empty mask, broadcast) */
+      std::vector<mra::Key<NDIM>> task_children;
       for (size_type c = 0; c < num_children; ++c) {
-        if (plan.out[c].count() == 0 || !plan.task[c]) continue;
+        if (!plan.task[c]) continue;
+        task_children.push_back(key.child_at(c));
         if (!plan.a_node_at[c]) balance |= 1 << c;
         if (!plan.b_node_at[c]) balance |= 1 << (num_children + c);
       }
 #ifndef MRA_ENABLE_HOST
       auto sends = ttg::device::forward();
-      sends.push_back(ttg::device::send<OUT>(key, std::move(plan.result)));
+      if (plan.has_result) sends.push_back(ttg::device::send<OUT>(key, std::move(plan.result)));
       for (size_type c = 0; c < num_children; ++c) {
         const mra::Key<NDIM> child = key.child_at(c);
-        if (plan.out[c].count() == 0) continue; // nothing continues here
-        if (plan.task[c]) sends.push_back(ttg::device::send<S>(child, std::move(plan.out[c])));
-        else              sends.push_back(ttg::device::send<OUT>(child, std::move(plan.out[c])));
+        if (plan.task[c])                sends.push_back(ttg::device::send<S>(child, std::move(plan.out[c])));
+        else if (plan.out[c].count() > 0) sends.push_back(ttg::device::send<OUT>(child, std::move(plan.out[c])));
+      }
+      if (!screen && !task_children.empty()) {
+        sends.push_back(ttg::device::broadcast<MASK>(std::move(task_children), mask_type{}));
       }
       if (balance != 0) sends.push_back(ttg::device::send<BALANCE>(key, balance));
       co_await std::move(sends);
 #else  // MRA_ENABLE_HOST
-      ttg::send<OUT>(key, std::move(plan.result));
+      if (plan.has_result) ttg::send<OUT>(key, std::move(plan.result));
       for (size_type c = 0; c < num_children; ++c) {
         const mra::Key<NDIM> child = key.child_at(c);
-        if (plan.out[c].count() == 0) continue; // nothing continues here
-        if (plan.task[c]) ttg::send<S>(child, std::move(plan.out[c]));
-        else              ttg::send<OUT>(child, std::move(plan.out[c]));
+        if (plan.task[c])                ttg::send<S>(child, std::move(plan.out[c]));
+        else if (plan.out[c].count() > 0) ttg::send<OUT>(child, std::move(plan.out[c]));
       }
+      if (!screen) for (const auto& child : task_children) ttg::send<MASK>(child, mask_type{});
       if (balance != 0) ttg::send<BALANCE>(key, balance);
 #endif // MRA_ENABLE_HOST
     };
 
     /**
      * Balance (no device work): an empty compressed node for every child where a or b has none
-     * but the product continues, as compute's mask says.
+     * but the product continues (or, with screening, where the other factor has a node), as
+     * compute's mask says; with screening also zero subtree norms for it.
      */
-    auto balance_fn = [fnsA, fnsB](const mra::Key<NDIM>& key, const int& balance) -> TASKTYPE {
+    auto balance_fn = [fnsA, fnsB, screen](const mra::Key<NDIM>& key, const int& balance) -> TASKTYPE {
 #ifndef MRA_ENABLE_HOST
       auto sends = ttg::device::forward();
 #endif // MRA_ENABLE_HOST
@@ -1205,15 +1310,19 @@ namespace mra {
         if ((balance >> c) & 1) {
 #ifndef MRA_ENABLE_HOST
           sends.push_back(ttg::device::send<0>(child, cnode_type(child, fnsA->num_functions(child))));
+          if (screen) sends.push_back(ttg::device::send<2>(child, normsq_type{}));
 #else  // MRA_ENABLE_HOST
           ttg::send<0>(child, cnode_type(child, fnsA->num_functions(child)));
+          if (screen) ttg::send<2>(child, normsq_type{});
 #endif // MRA_ENABLE_HOST
         }
         if ((balance >> (num_children + c)) & 1) {
 #ifndef MRA_ENABLE_HOST
           sends.push_back(ttg::device::send<1>(child, cnode_type(child, fnsB->num_functions(child))));
+          if (screen) sends.push_back(ttg::device::send<3>(child, normsq_type{}));
 #else  // MRA_ENABLE_HOST
           ttg::send<1>(child, cnode_type(child, fnsB->num_functions(child)));
+          if (screen) ttg::send<3>(child, normsq_type{});
 #endif // MRA_ENABLE_HOST
         }
       }
@@ -1221,20 +1330,157 @@ namespace mra {
       co_await std::move(sends);
 #endif // MRA_ENABLE_HOST
     };
-    auto balance_tt = ttg::make_tt<Space>(std::move(balance_fn), ttg::edges(balance_e),
-                                          ttg::edges(balance_a, balance_b), name + "-balance",
-                                          {"mask"}, {"balance_a", "balance_b"});
+    /* without screening, the norm outputs are not connected (and nothing is sent on them) */
+    std::unique_ptr<ttg::TTBase> balance_tt;
+    if (screen) {
+      auto tt = ttg::make_tt<Space>(std::move(balance_fn), ttg::edges(balance_e),
+                                    ttg::edges(balance_a, balance_b, *dn_a_bal, *dn_b_bal), name + "-balance",
+                                    {"mask"}, {"balance_a", "balance_b", "dnorm_a", "dnorm_b"});
+      if constexpr (!std::is_same_v<ProcMap, ttg::Void>) tt->set_keymap(procmap);
+      balance_tt = std::move(tt);
+    } else {
+      auto tt = ttg::make_tt<Space>(std::move(balance_fn), ttg::edges(balance_e),
+                                    ttg::edges(balance_a, balance_b), name + "-balance",
+                                    {"mask"}, {"balance_a", "balance_b"});
+      if constexpr (!std::is_same_v<ProcMap, ttg::Void>) tt->set_keymap(procmap);
+      balance_tt = std::move(tt);
+    }
 
+    std::vector<std::unique_ptr<ttg::TTBase>> ops;
+    if (screen) {
+      /* the subtree norms of the factors */
+      for (auto& op : make_norm_tree<T, NDIM>(fnsA, K, a, *dn_a_e, name + "-dnorm_a", procmap, devicemap)) {
+        ops.push_back(std::move(op));
+      }
+      for (auto& op : make_norm_tree<T, NDIM>(fnsB, K, b, *dn_b_e, name + "-dnorm_b", procmap, devicemap)) {
+        ops.push_back(std::move(op));
+      }
+
+#ifndef MRA_ENABLE_HOST
+      std::shared_ptr<detail::GroupedBatchPoolRegistry<detail::NormBatchArg<T, NDIM>>> norm_pool;
+      if (enable_batching) {
+        norm_pool = detail::shared_pool_registry<detail::NormBatchArg<T, NDIM>>(max_batch_size);
+      }
+#else  // MRA_ENABLE_HOST
+      std::nullptr_t norm_pool = nullptr; // never used, only captured
+#endif // MRA_ENABLE_HOST
+
+      /**
+       * Screen (between the task at the parent and the one at the key): decides which products
+       * end at the key (see MultiplyScreening) from the squared norms of the scaling
+       * coefficients passed down, computed here on the device, and the subtree norms of the
+       * factors, and forwards the scaling coefficients with that mask to the task at the key.
+       */
+      auto screen_fn = [fnsA, fnsB, K, screening, enable_batching, norm_pool](
+                         const mra::Key<NDIM>& key, const node_type& s_in, const normsq_type& dn_a,
+                         const normsq_type& dn_b) -> TASKTYPE {
+        const size_type NA = fnsA->num_functions(key), N = fnsB->num_functions(key);
+        const size_type M = NA + N;
+        auto ia_of = [&](size_type j) { return (NA == 1) ? size_type(0) : j; };
+        /* the products that would continue below the key: those screening can end here */
+        auto continues = [&](size_type j) {
+          const LeafStatus sa = s_in.leaf_status(ia_of(j)), sb = s_in.leaf_status(NA + j);
+          return sa != LeafStatus::Invalid && sb != LeafStatus::Invalid
+                 && (sa == LeafStatus::Inner || sb == LeafStatus::Inner);
+        };
+        bool any = false;
+        for (size_type j = 0; j < N && !any; ++j) any = continues(j);
+        mask_type screened;
+        if (key.level() > 0 && any && !s_in.empty()) {
+          normsq_type s2;
+          const size_type n_nonzero = s_in.coeffs().sparsity().count_nonzero();
+          if (n_nonzero == 0) {
+            s2.assign(M, T(0));
+          } else
+#ifndef MRA_ENABLE_HOST
+          /* with results_via_slot(), the batch's kernel writes the norms into its slot, from where
+           * they are copied into s2 (host memory) before this task resumes (cf. make_norm) */
+          if (enable_batching && detail::results_via_slot()) {
+            s2.resize(M);
+            co_await ttg::device::select(s_in.coeffs().buffer());
+            auto s_view = s_in.coeffs().current_view();
+            T* norm_result_ptr = s2.data();
+            auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(s_view, norm_result_ptr, M);
+            detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K);
+            co_await ttg::device::wait();
+          } else
+#endif // MRA_ENABLE_HOST
+          {
+            /* the kernel writes every function's entry, no need to sync the tensor in */
+            auto norms_result = DenseTensor<T, 1>(M, ttg::scope::SyncOut);
+#ifndef MRA_ENABLE_HOST
+            co_await ttg::device::select(norms_result.buffer(), s_in.coeffs().buffer());
+#endif // MRA_ENABLE_HOST
+            auto s_view = s_in.coeffs().current_view();
+            auto norm_result_view = norms_result.current_view();
+#ifndef MRA_ENABLE_HOST
+            if (enable_batching) {
+              T* norm_result_ptr = norm_result_view.data();
+              auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(s_view, norm_result_ptr, M);
+              detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K);
+            } else
+#endif // MRA_ENABLE_HOST
+            {
+              submit_norm_kernel<T, NDIM>(key, M, K, s_view, norm_result_view, ttg::device::current_stream());
+            }
+#ifndef MRA_ENABLE_HOST
+            co_await ttg::device::wait(norms_result.buffer());
+#endif // MRA_ENABLE_HOST
+            const T* host_norms = norms_result.buffer().host_ptr();
+            s2.assign(host_norms, host_norms + M);
+          }
+
+          const T tol = mra::truncate_tol(key, screening.thresh, screening.cell_min_width, screening.truncate_mode);
+          screened.assign(N, 0);
+          for (size_type j = 0; j < N; ++j) {
+            if (!continues(j)) continue;
+            const size_type ia = ia_of(j);
+            /* ||d f|| is zero where f's tree ended (it is a leaf here) */
+            const T ad = (s_in.leaf_status(ia) == LeafStatus::Inner && !dn_a.empty()) ? std::sqrt(dn_a[ia]) : T(0);
+            const T bd = (s_in.leaf_status(NA + j) == LeafStatus::Inner && !dn_b.empty()) ? std::sqrt(dn_b[j]) : T(0);
+            const T an = std::sqrt(s2[ia] + ad*ad), bn = std::sqrt(s2[NA + j] + bd*bd);
+            if (bn*ad + an*bd + ad*bd <= tol) screened[j] = 1;
+          }
+        }
+#ifndef MRA_ENABLE_HOST
+        auto sends = ttg::device::forward(ttg::device::send<0>(key, s_in),
+                                          ttg::device::send<1>(key, std::move(screened)));
+        co_await std::move(sends);
+#else  // MRA_ENABLE_HOST
+        ttg::send<0>(key, s_in);
+        ttg::send<1>(key, std::move(screened));
+#endif // MRA_ENABLE_HOST
+      };
+      auto screen_tt = ttg::make_tt<Space>(std::move(screen_fn),
+                                           ttg::edges(ttg::fuse(s_e, primer_e), ttg::fuse(*dn_a_e, *dn_a_bal),
+                                                      ttg::fuse(*dn_b_e, *dn_b_bal)),
+                                           ttg::edges(*s_scr_e, *mask_scr_e), name + "-screen",
+                                           {"s", "dnorm_a", "dnorm_b"}, {"s", "screened"});
+      if constexpr (!std::is_same_v<ProcMap, ttg::Void>) screen_tt->set_keymap(procmap);
+      if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) screen_tt->set_devicemap(devicemap);
+#ifndef MRA_ENABLE_HOST
+      if (enable_batching) {
+        screen_tt->set_batch_matcher([](const mra::Key<NDIM>&, const mra::Key<NDIM>&) { return true; },
+                                     max_batch_size);
+      }
+#endif // MRA_ENABLE_HOST
+      ops.push_back(std::move(screen_tt));
+    }
+
+    /* with screening, the scaling coefficients and the mask come from the screen task (the
+     * multiply task's own mask output and the primer's are then not sent on) */
+    ttg::Edge<mra::Key<NDIM>, node_type> s_in_e = screen ? *s_scr_e : ttg::fuse(s_e, primer_e);
+    ttg::Edge<mra::Key<NDIM>, mask_type> mask_in_e = screen ? ttg::fuse(*mask_scr_e, mask_e, primer_mask_e)
+                                                            : ttg::fuse(mask_e, primer_mask_e);
     auto multiply_tt = ttg::make_tt<Space>(std::move(multiply_fn),
-                                           ttg::edges(ttg::fuse(balance_a, a), ttg::fuse(balance_b, b),
-                                                      ttg::fuse(s_e, primer_e)),
-                                           ttg::edges(out, s_e, balance_e),
-                                           name, {"a", "b", "s"}, {"out", "s", "balance"});
+                                           ttg::edges(ttg::fuse(balance_a, a), ttg::fuse(balance_b, b), s_in_e,
+                                                      mask_in_e),
+                                           ttg::edges(out, s_e, balance_e, mask_e),
+                                           name, {"a", "b", "s", "screened"}, {"out", "s", "balance", "screened"});
 
     if constexpr (!std::is_same_v<ProcMap, ttg::Void>) {
       primer_tt->set_keymap(procmap);
       multiply_tt->set_keymap(procmap);
-      balance_tt->set_keymap(procmap);
     }
     if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) {
       primer_tt->set_devicemap(devicemap);
@@ -1249,10 +1495,9 @@ namespace mra {
 
     auto ins = std::make_tuple(multiply_tt->template in<0>(), multiply_tt->template in<1>());
     auto outs = std::make_tuple(multiply_tt->template out<OUT>());
-    std::vector<std::unique_ptr<ttg::TTBase>> ops(3);
-    ops[0] = std::move(primer_tt);
-    ops[1] = std::move(multiply_tt);
-    ops[2] = std::move(balance_tt);
+    ops.push_back(std::move(primer_tt));
+    ops.push_back(std::move(multiply_tt));
+    ops.push_back(std::move(balance_tt));
     return make_ttg(std::move(ops), ins, outs, name);
   }
 
@@ -1342,7 +1587,7 @@ namespace mra {
         if (!stage_work) input.add(work);
         if (!node.empty()) input.add(node.coeffs().buffer());
         if (!s_in.empty()) input.add(s_in.coeffs().buffer());
-        if (!plan.result.empty()) input.add(plan.result.coeffs().buffer());
+        if (plan.has_result && !plan.result.empty()) input.add(plan.result.coeffs().buffer());
         for (auto& o : plan.out) if (!o.empty()) input.add(o.coeffs().buffer());
         co_await ttg::device::select(input);
 #endif // MRA_ENABLE_HOST

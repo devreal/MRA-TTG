@@ -2,6 +2,8 @@
 #define MRA_TASKS_TRANSFORM_H
 
 #include <algorithm>
+#include <cassert>
+#include <cmath>
 #include <array>
 #include <memory>
 #include <optional>
@@ -16,10 +18,13 @@
 #include "mra/tensor/sparsityinfo.h"
 #include "mra/tensor/functionnode.h"
 #include "mra/kernels/transform_functions.h"
+#include "mra/kernels/norm.h"
+#include "mra/ops/functions.h"
 #include "mra/tasks/common.h"
 
 #include <ttg/serialization/backends.h>
 #include <ttg/serialization/std/array.h>
+#include <ttg/serialization/std/vector.h>
 
 namespace mra {
 
@@ -46,9 +51,27 @@ namespace mra {
    * device data, so it runs ahead of the transform kernels and exposes more tasks
    * for batching.
    *
-   * The input must be compressed, not non-standard. No screening is applied;
-   * truncate the result if needed.
+   * The input must be compressed, not non-standard. Without screening (the default), an
+   * output is non-zero at a key wherever an input it depends on is; truncate the result
+   * if needed. Because U is usually dense (an orthonormalization or a localization),
+   * that makes every output non-zero, and allocated, wherever any input is. With
+   * screening (TransformScreening::thresh > 0), output j is left zero at a key below the
+   * root if sum_i |U(i,j)| ||in_i|| <= truncate_tol(key) there, a bound on its
+   * coefficients (cf. madness::FunctionImpl::vtransform_doit, which screens each
+   * |U(i,j)| ||in_i|| alone). The norms of the input nodes are computed on the device by
+   * the dispatch task. The tree structure is not screened: an output left zero at a key
+   * still continues below it where an input it depends on does.
    */
+
+  /// screening of the outputs of make_transform (see there); off with thresh == 0
+  template <typename T>
+  struct TransformScreening {
+    T thresh = T(0);
+    int truncate_mode = 0;
+    T cell_min_width = T(1);
+    bool enabled() const { return thresh > T(0); }
+  };
+
   namespace detail {
     /**
      * The host metadata of an input node that the propagate task reads: whether it is
@@ -99,17 +122,35 @@ namespace mra {
     void transform_structure(const NodeT& in_node,
                              const T* U, size_type N, size_type M,
                              std::vector<std::array<bool, mra::Key<NDIM>::num_children()>>& has_child,
-                             SparsityInfo& sparsity)
+                             SparsityInfo& sparsity,
+                             const std::vector<T>& normsq = {}, T tol = T(0))
     {
+      /* with the squared norms of the input functions here, an output is non-zero only if
+       * the bound on its norm, sum_i |U(i,j)| ||in_i||, exceeds tol */
+      const bool screen = !normsq.empty();
+      std::vector<T> norms, bound;
+      if (screen) {
+        assert(normsq.size() == N);
+        norms.resize(N);
+        for (size_type i = 0; i < N; ++i) norms[i] = std::sqrt(normsq[i]);
+        bound.assign(M, T(0));
+      }
+      std::vector<char> nonzero(M, 0);
       has_child.assign(M, {});
       for (size_type i = 0; i < N; ++i) {
         for (size_type j = 0; j < M; ++j) {
           if (U[i*M + j] == T(0)) continue;
-          if (!in_node.is_zero(i)) sparsity.set_nonzero(j);
+          if (!in_node.is_zero(i)) {
+            nonzero[j] = 1;
+            if (screen) bound[j] += std::abs(U[i*M + j]) * norms[i];
+          }
           for (int c = 0; c < mra::Key<NDIM>::num_children(); ++c) {
             has_child[j][c] = has_child[j][c] || !in_node.is_child_leaf(i, c);
           }
         }
+      }
+      for (size_type j = 0; j < M; ++j) {
+        if (nonzero[j] && (!screen || bound[j] > tol)) sparsity.set_nonzero(j);
       }
     }
 
@@ -162,10 +203,13 @@ namespace mra {
                              ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> out,
                              const std::string& name,
                              ProcMap procmap,
-                             DeviceMap devicemap)
+                             DeviceMap devicemap,
+                             const TransformScreening<T>& screening)
   {
     using node_type = mra::FunctionsCompressedNode<T, NDIM>;
     using matrix_type = mra::DenseTensor<T, 2>;
+    using norm_tensor_type = mra::DenseTensor<T, 1>;
+    using norm_vector_type = std::vector<T>;
     static constexpr const int num_children = mra::Key<NDIM>::num_children();
 
     /* batching is controlled process-wide (mra/misc/batch_size.h), read once here; U is
@@ -182,25 +226,82 @@ namespace mra {
 #else  // MRA_ENABLE_HOST
     std::nullptr_t batch_pool = nullptr; // never used, only captured
 #endif // MRA_ENABLE_HOST
+    /* with screening, the dispatch task computes the norms of the input nodes */
+#ifndef MRA_ENABLE_HOST
+    std::shared_ptr<detail::GroupedBatchPoolRegistry<detail::NormBatchArg<T, NDIM>>> norm_pool;
+    if (enable_batching && screening.enabled()) {
+      norm_pool = detail::shared_pool_registry<detail::NormBatchArg<T, NDIM>>(max_batch_size);
+    }
+#else  // MRA_ENABLE_HOST
+    std::nullptr_t norm_pool = nullptr; // never used, only captured
+#endif // MRA_ENABLE_HOST
 
     using structure_type = detail::TransformNodeStructure<NDIM>;
     ttg::Edge<mra::Key<NDIM>, structure_type> node_p;
     ttg::Edge<mra::Key<NDIM>, node_type> node_t;
     ttg::Edge<mra::Key<NDIM>, matrix_type> U_p(name + "-U"), U_t;
+    /* the squared norms of the functions of an input node, for screening (empty without) */
+    ttg::Edge<mra::Key<NDIM>, norm_vector_type> norms_t;
 
     /**
      * Forward the input nodes to the transform task, their structure to the propagate
      * task, and seed the root with U, if it is fixed. The propagate task receives only
      * the structure: sending it the node would push its coefficients out to the host.
+     * With screening, also computes the squared norms of the functions at the node
+     * (below the root) for the transform task (see transform_structure).
      */
-    auto dispatch_fn = [U_fixed, fns_in, fns_out, name](const mra::Key<NDIM>& key, const node_type& node) -> TASKTYPE {
-      structure_type structure(node, fns_in->num_functions(key));
+    auto dispatch_fn = [U_fixed, fns_in, fns_out, name, K, screening, enable_batching, norm_pool](
+                         const mra::Key<NDIM>& key, const node_type& node) -> TASKTYPE {
+      const size_type N = fns_in->num_functions(key);
+      structure_type structure(node, N);
+      norm_vector_type normsq;
+      const size_type n_nonzero = node.empty() ? 0 : node.coeffs().sparsity().count_nonzero();
+      const bool compute_norms = screening.enabled() && key.level() > 0 && n_nonzero > 0;
+#ifndef MRA_ENABLE_HOST
+      /* with results_via_slot(), a batch's kernel writes the norms into its slot, from where they
+       * are copied into normsq (host memory) before this task resumes (cf. make_norm) */
+      if (compute_norms && enable_batching && detail::results_via_slot()) {
+        normsq.resize(N);
+        co_await ttg::device::select(node.coeffs().buffer());
+        auto node_view = node.coeffs().current_view();
+        T* norm_result_ptr = normsq.data();
+        auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N);
+        detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K);
+        co_await ttg::device::wait();
+      } else
+#endif // MRA_ENABLE_HOST
+      if (compute_norms) {
+        /* the kernel writes every function's entry, no need to sync the tensor in */
+        auto norms_result = norm_tensor_type(N, ttg::scope::SyncOut);
+#ifndef MRA_ENABLE_HOST
+        co_await ttg::device::select(norms_result.buffer(), node.coeffs().buffer());
+#endif // MRA_ENABLE_HOST
+        auto node_view = node.coeffs().current_view();
+        auto norm_result_view = norms_result.current_view();
+#ifndef MRA_ENABLE_HOST
+        if (enable_batching) {
+          T* norm_result_ptr = norm_result_view.data();
+          auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N);
+          detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K);
+        } else
+#endif // MRA_ENABLE_HOST
+        {
+          submit_norm_kernel<T, NDIM>(key, N, K, node_view, norm_result_view, ttg::device::current_stream());
+        }
+#ifndef MRA_ENABLE_HOST
+        co_await ttg::device::wait(norms_result.buffer());
+#endif // MRA_ENABLE_HOST
+        const T* host_norms = norms_result.buffer().host_ptr();
+        normsq.assign(host_norms, host_norms + N);
+      }
 #ifndef MRA_ENABLE_HOST
       auto sends = ttg::device::forward(ttg::device::send<0>(key, std::move(structure)),
-                                        ttg::device::send<1>(key, node));
+                                        ttg::device::send<1>(key, node),
+                                        ttg::device::send<3>(key, std::move(normsq)));
 #else  // MRA_ENABLE_HOST
       ttg::send<0>(key, std::move(structure));
       ttg::send<1>(key, node);
+      ttg::send<3>(key, std::move(normsq));
 #endif // MRA_ENABLE_HOST
       if (key.level() == 0 && U_fixed) {
         matrix_type U = group_block<T>(*U_fixed, *fns_in, *fns_out, key.group(), name);
@@ -216,7 +317,7 @@ namespace mra {
     };
 
     auto dispatch_tt = ttg::make_tt<Space>(std::move(dispatch_fn),
-                                           ttg::edges(in), ttg::edges(node_p, node_t, U_p),
+                                           ttg::edges(in), ttg::edges(node_p, node_t, U_p, norms_t),
                                            name + "-dispatch");
 
     /**
@@ -272,10 +373,11 @@ namespace mra {
                                             ttg::edges(U_t, U_p),
                                             name + "-propagate", {"node", "U"}, {"U", "child U"});
 
-    auto transform_fn = [fns_in, fns_out, K, enable_batching, batch_pool, total_functions](
+    auto transform_fn = [fns_in, fns_out, K, enable_batching, batch_pool, total_functions, screening](
                                                       const mra::Key<NDIM>& key,
                                                       const node_type& in_node,
-                                                      const matrix_type& U) -> TASKTYPE {
+                                                      const matrix_type& U,
+                                                      const norm_vector_type& normsq) -> TASKTYPE {
       const size_type N = fns_in->num_functions(key);
       const size_type M = fns_out->num_functions(key);
       if (U.dim(0) == 0) {   // no output function here or below (see propagate)
@@ -286,10 +388,13 @@ namespace mra {
 #endif // MRA_ENABLE_HOST
       }
 
-      /* output functions with a non-zero node here, and with children below here */
+      /* output functions with a non-zero node here (screened, see transform_structure), and
+       * with children below here */
       SparsityInfo sparsity(M, SparsityInfo::InitType::AllZero);
       std::vector<std::array<bool, num_children>> has_child;
-      detail::transform_structure<T, NDIM>(in_node, U.buffer().host_ptr(), N, M, has_child, sparsity);
+      const T tol = normsq.empty() ? T(0)
+                  : mra::truncate_tol(key, screening.thresh, screening.cell_min_width, screening.truncate_mode);
+      detail::transform_structure<T, NDIM>(in_node, U.buffer().host_ptr(), N, M, has_child, sparsity, normsq, tol);
 
       const size_type n_nonzero = sparsity.count_nonzero();
       node_type out = (n_nonzero > 0) ? node_type(key, sparsity, K, ttg::scope::Allocate)
@@ -363,9 +468,9 @@ namespace mra {
     };
 
     auto transform_tt = ttg::make_tt<Space>(std::move(transform_fn),
-                                            ttg::edges(node_t, U_t),
+                                            ttg::edges(node_t, U_t, norms_t),
                                             ttg::edges(out),
-                                            name, {"node", "U"}, {"out"});
+                                            name, {"node", "U", "norms"}, {"out"});
 
     if constexpr (!std::is_same_v<ProcMap, ttg::Void>) {
       dispatch_tt->set_keymap(procmap);
@@ -378,6 +483,10 @@ namespace mra {
       transform_tt->set_devicemap(devicemap);
     }
 #ifndef MRA_ENABLE_HOST
+    if (enable_batching && screening.enabled()) {
+      /* the norm kernels have no operator data: any two may be batched */
+      dispatch_tt->set_batch_matcher([](const mra::Key<NDIM>&, const mra::Key<NDIM>&) { return true; }, max_batch_size);
+    }
     if (enable_batching) {
       /* the tasks of a group of functions share U: its block when there are several */
       transform_tt->set_batch_matcher([](const mra::Key<NDIM>& a, const mra::Key<NDIM>& b) { return a.group() == b.group(); },
@@ -406,7 +515,8 @@ namespace mra {
                       ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> out,
                       const std::string& name = "transform",
                       ProcMap procmap = {},
-                      DeviceMap devicemap = {})
+                      DeviceMap devicemap = {},
+                      const TransformScreening<T>& screening = {})
   {
     if (U->dim(0) != fns_in->num_functions() || U->dim(1) != fns_out->num_functions()) {
       throw std::runtime_error(name + ": U must be (number of input functions) x (number of output functions)");
@@ -419,7 +529,7 @@ namespace mra {
       (void)detail::group_block<T>(*U, *fns_in, *fns_out, b, name);
     }
     return detail::make_transform_impl<T, NDIM>(fns_in, fns_out, K, ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 2>>(),
-                                                U, in, out, name, procmap, devicemap);
+                                                U, in, out, name, procmap, devicemap, screening);
   }
 
   /**
@@ -437,9 +547,11 @@ namespace mra {
                       ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> out,
                       const std::string& name = "transform",
                       ProcMap procmap = {},
-                      DeviceMap devicemap = {})
+                      DeviceMap devicemap = {},
+                      const TransformScreening<T>& screening = {})
   {
-    return detail::make_transform_impl<T, NDIM>(fns_in, fns_out, K, U, nullptr, in, out, name, procmap, devicemap);
+    return detail::make_transform_impl<T, NDIM>(fns_in, fns_out, K, U, nullptr, in, out, name, procmap, devicemap,
+                                                screening);
   }
 
 } // namespace mra
