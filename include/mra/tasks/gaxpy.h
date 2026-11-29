@@ -3,6 +3,7 @@
 
 #include <any>
 #include <ttg.h>
+#include "mra/misc/device_wait.h"
 #include "mra/kernels.h"
 #include "mra/misc/key.h"
 #include "mra/misc/types.h"
@@ -149,7 +150,7 @@ namespace mra{
          * leader's launch and the stream event recorded after the batch was submitted. */
         norms.compute();
 #ifndef MRA_ENABLE_HOST
-        co_await ttg::device::wait(norms.buffer());
+        MRA_WAIT_FINAL(norms.buffer());
 #endif // MRA_ENABLE_HOST
         norms.verify();
 

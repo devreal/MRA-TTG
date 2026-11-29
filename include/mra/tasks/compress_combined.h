@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <ttg.h>
+#include "mra/misc/device_wait.h"
 #include "mra/misc/two_level.h"
 #include "mra/tasks/compress.h"
 #include "mra/tensor/combinednode.h"
@@ -388,17 +389,17 @@ namespace mra {
         if (may_truncate) {
           if (slot_results || pack_member) {
 #if defined(MRA_CHECK_NORMS)
-            co_await ttg::device::wait(norms.buffer());
+            MRA_WAIT_FINAL(norms.buffer());
 #else
-            co_await ttg::device::wait();
+            MRA_WAIT_FINAL();
 #endif
           } else {
-            co_await ttg::device::wait(d_sumsq, norms.buffer());
+            MRA_WAIT_FINAL(d_sumsq, norms.buffer());
           }
         }
 #if defined(MRA_CHECK_NORMS)
         else {
-          co_await ttg::device::wait(norms.buffer());
+          MRA_WAIT_FINAL(norms.buffer());
         }
 #endif // MRA_CHECK_NORMS
 #endif // MRA_ENABLE_HOST

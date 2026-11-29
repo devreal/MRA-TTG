@@ -7,6 +7,7 @@
 #include <sstream>
 #include <vector>
 #include <iostream>
+#include "mra/misc/device_wait.h"
 #include "mra/kernels.h"
 #include "mra/tasks/common.h"
 #include "mra/misc/batch_group.h"
@@ -538,17 +539,17 @@ namespace detail {
               /* the sums land in d_sumsq's host memory (sumsq_host if packed) once the batch's
                * stream work completed */
 #if defined(MRA_CHECK_NORMS)
-              co_await ttg::device::wait(norms.buffer());
+              MRA_WAIT_FINAL(norms.buffer());
 #else
-              co_await ttg::device::wait();
+              MRA_WAIT_FINAL();
 #endif
             } else {
-              co_await ttg::device::wait(d_sumsq, norms.buffer());
+              MRA_WAIT_FINAL(d_sumsq, norms.buffer());
             }
           }
 #if defined(MRA_CHECK_NORMS)
           else {
-            co_await ttg::device::wait(norms.buffer());
+            MRA_WAIT_FINAL(norms.buffer());
           }
 #endif // MRA_CHECK_NORMS
 #endif // MRA_ENABLE_HOST

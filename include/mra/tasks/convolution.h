@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <ttg.h>
+#include "mra/misc/device_wait.h"
 #include "mra/kernels.h"
 #include "mra/misc/batch_size.h"
 #include "mra/misc/key.h"
@@ -1144,19 +1145,29 @@ namespace mra {
         // R/S and the assembled norms tensor are only ever consumed on the
         // device, so they stay there.
         // need_generate implies need_assemble (see the try_get_op() loop above).
-        if (slot_results) {
-          if (need_generate) {
-            co_await ttg::device::wait(res.level_work->norms1d.buffer());
+        if (need_assemble && op.validate_ops_enabled()) {
+          if (slot_results) {
+            if (need_generate) {
+              co_await ttg::device::wait(res.level_work->norms1d.buffer());
+            } else {
+              co_await ttg::device::wait();
+            }
+          } else if (need_generate) {
+            co_await ttg::device::wait(resnorms.buffer(), res.level_work->norms1d.buffer());
           } else {
-            co_await ttg::device::wait();
+            co_await ttg::device::wait(resnorms.buffer());
+          }
+          co_await ttg::device::wait(norms->buffer()); // DEBUG: publish_op() validates it on the host
+        } else if (slot_results) {
+          if (need_generate) {
+            MRA_WAIT_FINAL(res.level_work->norms1d.buffer());
+          } else {
+            MRA_WAIT_FINAL();
           }
         } else if (need_generate) {
-          co_await ttg::device::wait(resnorms.buffer(), res.level_work->norms1d.buffer());
+          MRA_WAIT_FINAL(resnorms.buffer(), res.level_work->norms1d.buffer());
         } else {
-          co_await ttg::device::wait(resnorms.buffer());
-        }
-        if (need_assemble && op.validate_ops_enabled()) {
-          co_await ttg::device::wait(norms->buffer()); // DEBUG: publish_op() validates it on the host
+          MRA_WAIT_FINAL(resnorms.buffer());
         }
         if (need_assemble) {
           // Publish only once this task has completed: until then the
@@ -1836,10 +1847,10 @@ namespace mra {
         if (final_chunk) {
           const T* resnorms_host;
           if (slot_results) {
-            co_await ttg::device::wait();
+            MRA_WAIT_FINAL();
             resnorms_host = resnorms.buffer().host_ptr();
           } else {
-            co_await ttg::device::wait(resnorms.buffer());
+            MRA_WAIT_FINAL(resnorms.buffer());
             resnorms_host = resnorms.view_on(ttg::device::Device::host()).data();
           }
           bool empty = true;
@@ -1944,10 +1955,10 @@ namespace mra {
         }
         const T* resnorms_host;
         if (slot_results) {
-          co_await ttg::device::wait();
+          MRA_WAIT_FINAL();
           resnorms_host = resnorms.buffer().host_ptr();
         } else {
-          co_await ttg::device::wait(resnorms.buffer());
+          MRA_WAIT_FINAL(resnorms.buffer());
           resnorms_host = resnorms.view_on(ttg::device::Device::host()).data();
         }
 

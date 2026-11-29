@@ -4,6 +4,7 @@
 #include <cmath>
 #include <vector>
 #include <ttg.h>
+#include "mra/misc/device_wait.h"
 #include "mra/misc/key.h"
 #include "mra/misc/types.h"
 #include "mra/misc/batch_size.h"
@@ -86,9 +87,9 @@ namespace mra{
         detail::submit_norm_batch_leader<T, NDIM>(batch, *batch_pool, K);
         fnnorms.compute();
 #if defined(MRA_CHECK_NORMS)
-        co_await ttg::device::wait(fnnorms.buffer());
+        MRA_WAIT_FINAL(fnnorms.buffer());
 #else
-        co_await ttg::device::wait();
+        MRA_WAIT_FINAL();
 #endif
         fnnorms.verify();
       } else
@@ -115,7 +116,7 @@ namespace mra{
 
         fnnorms.compute();
 #ifndef MRA_ENABLE_HOST
-        co_await ttg::device::wait(norms_result.buffer(), fnnorms.buffer());
+        MRA_WAIT_FINAL(norms_result.buffer(), fnnorms.buffer());
 #endif // MRA_ENABLE_HOST
         fnnorms.verify();
 
