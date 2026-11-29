@@ -873,6 +873,15 @@ namespace mra {
       return m_ptr;
     }
 
+    /**
+     * The storage pointer itself, for code that makes a view before its storage has a
+     * device address and sets the address later, in place (see detail::PackedMemberBuilder).
+     * Assigning a view instead would copy values, see operator=.
+     */
+    SCOPE value_type*& storage_ref() {
+      return m_ptr;
+    }
+
 
     /// Copy into patch
     /// Device: assumes this operation is called by all threads in a block, synchronizes

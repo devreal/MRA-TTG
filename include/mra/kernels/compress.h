@@ -12,6 +12,7 @@
 #include "mra/kernels/transform.h"
 #include "mra/ops/functions.h"
 #include "mra/misc/device_batch_pool.h"
+#include "mra/misc/packed_member.h"
 #include "mra/tensor/sparsitymanager.h"
 #include "mra/misc/key.h"
 #include "mra/misc/maxk.h"
@@ -697,9 +698,11 @@ namespace mra {
       size_type K,
       bool is_ns,
       const HgtT& hgT,
-      ttg::device::Stream stream)
+      ttg::device::Stream stream,
+      const unsigned char* kept_base = nullptr)  // base of the members' child_kept_offset, slot.dev_src if null
 #if defined(MRA_HAVE_KERNEL_DEFINITIONS)
     {
+      if (kept_base == nullptr) kept_base = slot.dev_src;
       Dim3 thread_dims = max_thread_dims(2*K);
       auto smem_size = transform_shmem_size<T, NDIM>(2*K);
       const int threads = static_cast<int>(thread_dims.x) * static_cast<int>(thread_dims.y) * static_cast<int>(thread_dims.z);
@@ -726,7 +729,7 @@ namespace mra {
         // with an empty grid is invalid
         if (grid_x > 0) {
           CALL_KERNEL((detail::compress_kernel_batched<T, NDIM, HgtT, KT>), grid_x, thread_dims, smem_size, stream,
-                      (args, member_offsets, num_members, total_nonzero, shared_tmp, slot.dev_src, Kc, is_ns, hgT));
+                      (args, member_offsets, num_members, total_nonzero, shared_tmp, kept_base, Kc, is_ns, hgT));
         }
       });
       checkSubmit();
@@ -1101,6 +1104,60 @@ namespace mra {
       launch_compress_kernel_batched<T, NDIM>(pool, slot, slot.dev_args + n1, slot.dev_offsets + n1 + 1,
                                               static_cast<size_type>(nb), total2, K, is_ns, hgT, stream);
       pool.mark_submitted(slot, stream);
+    }
+
+    /**
+     * The parts of a compress member's record (see mra/misc/packed_member.h) that do not
+     * depend on where its inputs live: the sparsity bytes of p and the result, copied to the
+     * start of their device buffers, and, where kept_children is not null, the children's
+     * kept bits as [num_children x n] bytes, whose record offset is returned (no_child_kept
+     * otherwise; the argument's child_kept_offset then needs PackedMemberBuilder::record_offset).
+     */
+    template <typename T, Dimension NDIM, typename PTensor, typename DTensor, typename KeptChildren>
+    size_type pack_compress_outputs(PackedMemberBuilder<CompressBatchArg<T, NDIM>>& b,
+                                    const PTensor& p, const DTensor& d, size_type n,
+                                    const KeptChildren* kept_children)
+    {
+      constexpr size_type num_children = Key<NDIM>::num_children();
+      {
+        auto [off, bytes] = b.payload(2 * n);
+        sparsity_to_bytes(p.sparsity(), reinterpret_cast<SparsityState*>(bytes), n);
+        sparsity_to_bytes(d.sparsity(), reinterpret_cast<SparsityState*>(bytes + n), n);
+        /* an output without nonzero functions may have no buffer */
+        if (p.buffer().size() > 0) b.copy(off, n, b.buffer(p.buffer()), 0);
+        if (d.buffer().size() > 0) b.copy(off + n, n, b.buffer(d.buffer()), 0);
+      }
+      if (kept_children == nullptr) return no_child_kept;
+      auto [off, packed] = b.payload(num_children * n);
+      for (size_type c = 0; c < num_children; ++c) {
+        const auto& ck = *(*kept_children)[c];
+        for (size_type i = 0; i < n; ++i) packed[c*n + i] = (!ck.empty() && ck[i] != T(0)) ? 1 : 0;
+      }
+      return off;
+    }
+
+    /**
+     * submit_compress_batch_leader for members that packed their own records (one argument
+     * each, launch group 0), called with the batch_view of `co_await
+     * ttg::device::coop<Key<NDIM>>(key, ref)`. The members' sums of squares go wherever
+     * their arguments point (pinned memory of the member).
+     */
+    template <typename T, Dimension NDIM, typename BatchView, typename HgtT>
+    PackedRecords submit_compress_packed_leader(
+      BatchView& batch,
+      GroupedBatchPoolRegistry<CompressBatchArg<T, NDIM>>& registry,
+      size_type K,
+      bool is_ns,
+      const HgtT& hgT)
+    {
+      using arg_t = CompressBatchArg<T, NDIM>;
+      if (!batch.is_leader()) return {};
+      BatchRange batch_range("compress", batch.size());
+      auto& pool = registry.get(ttg::device::current_device());
+      return submit_packed_batch<arg_t, 1>(batch, pool, [&](const PackedBatch& b, auto& slot, ttg::device::Stream stream) {
+        launch_compress_kernel_batched<T, NDIM>(pool, slot, reinterpret_cast<arg_t*>(b.args[0]), b.offsets[0],
+                                                b.num_args[0], b.total_items[0], K, is_ns, hgT, stream, b.dev);
+      });
     }
 
   } // namespace detail

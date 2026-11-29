@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include <ttg.h>
@@ -372,6 +373,16 @@ namespace mra {
 #endif // MRA_ENABLE_HOST
       std::vector<key_type> host_src_keys;
       std::vector<std::uint8_t> host_unfilter;
+#ifndef MRA_ENABLE_HOST
+      /* batched, this worker packs the member's records (see mra/misc/packed_member.h): one
+       * for the derivatives, one for the spawn, with the keys, flags and output sparsity */
+      const bool pack_member = enable_batching && detail::pack_members_on_workers();
+      using deriv_arg_t = detail::GradientDerivativeBatchArg<T, NDIM>;
+      using spawn_arg_t = detail::GradientSpawnBatchArg<T, NDIM>;
+      std::optional<detail::PackedMemberBuilder<deriv_arg_t>> deriv_packer;
+      std::optional<detail::PackedMemberBuilder<spawn_arg_t>> spawn_packer;
+      detail::PackedRecords batch_records; // a packed batch leader's, freed once its task completed
+#endif // MRA_ENABLE_HOST
       if (total_nonzero > 0 || has_children) {
         const auto& operators = functiondata.get_operators();
         const auto& phibar = functiondata.get_phibar();
@@ -400,6 +411,63 @@ namespace mra {
         std::uint8_t* uf = stage_meta ? host_unfilter.data() : unfilter.host_ptr();
         for (size_type j = 0; j < N; ++j) uf[j] = (S.leaf_status(j) == LeafStatus::Inner);
 #ifndef MRA_ENABLE_HOST
+        if (pack_member) {
+          /* the views as current_view() makes them; point() replaces their host addresses by
+           * offsets into buffers, completed on the device */
+          auto tensor_field = [](auto& b, auto& a, auto& view, const auto& node) {
+            if (node.empty() || node.coeffs().buffer().size() == 0) {
+              view.storage_ref() = nullptr;
+            } else {
+              b.point(a, view, b.buffer(node.coeffs().buffer()), 0);
+            }
+          };
+          auto push_sparsity = [](auto& b, const auto& node) {
+            const size_type n = node.coeffs().dim(0);
+            auto [off, bytes] = b.payload(n);
+            detail::sparsity_to_bytes(node.coeffs().sparsity(), reinterpret_cast<detail::SparsityState*>(bytes), n);
+            b.copy(off, n, b.buffer(node.coeffs().buffer()), 0);
+          };
+          if (total_nonzero > 0) {
+            auto& b = deriv_packer.emplace();
+            const size_type keys_off = b.payload(host_src_keys.data(), host_src_keys.size()*sizeof(key_type));
+            for (Dimension a = 0; a < NDIM; ++a) {
+              if (n_nonzero[a] == 0) continue;
+              push_sparsity(b, result[a]);
+              const node_type& left = *nb[nb_index(a, -1)];
+              const node_type& right = *nb[nb_index(a, 1)];
+              b.add_arg(0, n_nonzero[a],
+                        deriv_arg_t(key, keys_off + size_type(3*a*N*sizeof(key_type)), left.coeffs().current_view(),
+                                    S.coeffs().current_view(), right.coeffs().current_view(),
+                                    result[a].coeffs().current_view(), N, size_type(a)),
+                        [&](deriv_arg_t& x) {
+                          b.record_offset(x, std::get<1>(x));
+                          tensor_field(b, x, std::get<2>(x), left);
+                          tensor_field(b, x, std::get<3>(x), S);
+                          tensor_field(b, x, std::get<4>(x), right);
+                          tensor_field(b, x, std::get<5>(x), result[a]);
+                        });
+            }
+            b.finalize();
+          }
+          if (has_children) {
+            auto& b = spawn_packer.emplace();
+            const size_type unfilter_off = b.payload(host_unfilter.data(), N);
+            for (auto& c : child_s) push_sparsity(b, c);
+            auto child_views_host = [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+              return std::array{(child_s[Is].coeffs().current_view())...};
+            }(std::make_index_sequence<num_children>{});
+            b.add_arg(0, N,
+                      spawn_arg_t(key, cnode.coeffs().current_view(), S.coeffs().current_view(), child_views_host,
+                                  unfilter_off, N),
+                      [&](spawn_arg_t& x) {
+                        b.record_offset(x, std::get<4>(x));
+                        tensor_field(b, x, std::get<1>(x), cnode);
+                        tensor_field(b, x, std::get<2>(x), S);
+                        for (size_type c = 0; c < num_children; ++c) tensor_field(b, x, std::get<3>(x)[c], child_s[c]);
+                      });
+            b.finalize();
+          }
+        }
         auto inputs = ttg::device::Input(db, operators.buffer(), phibar.buffer(), phi.buffer(), quad_x.buffer(),
                                          hg.buffer());
         if (!stage_meta) {
@@ -440,7 +508,15 @@ namespace mra {
           return std::array{(child_s[Is].coeffs().current_view())...};
         }(std::make_index_sequence<num_children>{});
 #ifndef MRA_ENABLE_HOST
-        if (enable_batching) {
+        if (pack_member) {
+          const detail::PackedMemberRef deriv_ref = deriv_packer ? deriv_packer->resolve() : detail::PackedMemberRef{};
+          const detail::PackedMemberRef spawn_ref = spawn_packer ? spawn_packer->resolve() : detail::PackedMemberRef{};
+          auto batch = co_await ttg::device::coop<key_type>(key, deriv_ref, spawn_ref);
+          batch_records = detail::submit_gradient_compute_packed_leader<T, NDIM>(
+            batch, *deriv_pool, *spawn_pool, D, operators.current_view(), phi.current_view(), phibar.current_view(),
+            quad_x.current_view(), hg.current_view(), K, FunctionData<T, NDIM>::BC_FREE,
+            FunctionData<T, NDIM>::BC_FREE);
+        } else if (enable_batching) {
           /* the leader issues the launches of every member (a task joins one batch only)
            * and pushes the sparsity of the outputs along with the batch */
           bool spawn_children = has_children;
@@ -518,6 +594,9 @@ namespace mra {
         ttg::broadcast<C_TAGS>(child_keys, std::move(inner));
 #endif // MRA_ENABLE_HOST
       }
+#ifndef MRA_ENABLE_HOST
+      if (!batch_records.empty()) sends.push_back(detail::release_on_complete(std::move(batch_records)));
+#endif // MRA_ENABLE_HOST
       MRA_GRAD_FLUSH
     };
     auto compute_tt = ttg::make_tt<Space>(std::move(compute_fn),

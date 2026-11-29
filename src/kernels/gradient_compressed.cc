@@ -68,7 +68,10 @@ namespace mra {
     size_type,
     int,
     int,
-    ttg::device::Stream);
+    ttg::device::Stream,
+    detail::GradientDerivativeBatchArg<double, 3>*,
+    const size_type*,
+    const unsigned char*);
 
   template void detail::launch_gradient_spawn_kernel_batched<
       double,
@@ -80,7 +83,10 @@ namespace mra {
     size_type,
     size_type,
     DenseTensorView<double, 2> const&,
-    ttg::device::Stream);
+    ttg::device::Stream,
+    detail::GradientSpawnBatchArg<double, 3>*,
+    const size_type*,
+    const unsigned char*);
 #endif // !MRA_ENABLE_HOST
 #endif // MRA_ENABLE_EXPLICIT_INSTANTIATION
 

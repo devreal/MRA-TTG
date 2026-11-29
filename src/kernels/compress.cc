@@ -74,7 +74,8 @@ namespace mra {
     size_type,
     bool,
     DenseTensorView<double, 2> const&,
-    ttg::device::Stream);
+    ttg::device::Stream,
+    const unsigned char*);
 #endif // !MRA_ENABLE_HOST
 #endif // MRA_ENABLE_EXPLICIT_INSTANTIATION
 

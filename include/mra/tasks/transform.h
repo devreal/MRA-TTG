@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <optional>
 #include <ttg.h>
 #include <utility>
 #include <vector>
@@ -298,8 +299,31 @@ namespace mra {
           out.set_child_leaf(j, c, !has_child[j][c]);
         }
       }
+#ifndef MRA_ENABLE_HOST
+      detail::PackedRecords batch_records; // a packed batch leader's, freed once its task completed
+#endif // MRA_ENABLE_HOST
       if (n_nonzero > 0) {
 #ifndef MRA_ENABLE_HOST
+        /* batched, this worker packs the member's record (see mra/misc/packed_member.h): its
+         * argument and the output's sparsity bytes */
+        std::optional<detail::PackedMemberBuilder<detail::TransformFunctionsBatchArg<T, NDIM>>> packer;
+        if (enable_batching && detail::pack_members_on_workers()) {
+          using arg_t = detail::TransformFunctionsBatchArg<T, NDIM>;
+          auto& b = packer.emplace();
+          auto [off, bytes] = b.payload(M);
+          detail::sparsity_to_bytes(out.coeffs().sparsity(), reinterpret_cast<detail::SparsityState*>(bytes), M);
+          b.copy(off, M, b.buffer(out.coeffs().buffer()), 0);
+          b.add_arg(0, n_nonzero, arg_t(in_node.coeffs().current_view(), out.coeffs().current_view(), N, M),
+                    [&](arg_t& a) {
+                      if (in_node.empty() || in_node.coeffs().buffer().size() == 0) {
+                        std::get<0>(a).storage_ref() = nullptr;
+                      } else {
+                        b.point(a, std::get<0>(a), b.buffer(in_node.coeffs().buffer()), 0);
+                      }
+                      b.point(a, std::get<1>(a), b.buffer(out.coeffs().buffer()), 0);
+                    });
+          b.finalize();
+        }
         auto input = ttg::device::Input(out.coeffs().buffer(), U.buffer());
         if (!in_node.empty()) input.add(in_node.coeffs().buffer());
         co_await ttg::device::select(input);
@@ -308,7 +332,11 @@ namespace mra {
         auto out_view = out.coeffs().current_view();
         const T* U_ptr = U.buffer().current_device_ptr();
 #ifndef MRA_ENABLE_HOST
-        if (enable_batching) {
+        if (packer) {
+          const detail::PackedMemberRef& ref = packer->resolve();
+          auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(key, ref);
+          batch_records = detail::submit_transform_functions_packed_leader<T, NDIM>(batch, *batch_pool, U_ptr, K);
+        } else if (enable_batching) {
           /* the output's sparsity is pushed by the leader along with the batch */
           auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(in_view, out_view, N, M, out.coeffs(), n_nonzero);
           detail::submit_transform_functions_batch_leader<T, NDIM>(batch, *batch_pool, U_ptr, K, total_functions);
@@ -322,7 +350,13 @@ namespace mra {
         }
       }
 #ifndef MRA_ENABLE_HOST
-      co_await ttg::device::send<0>(key, std::move(out));
+      if (!batch_records.empty()) {
+        auto sends = ttg::device::forward(ttg::device::send<0>(key, std::move(out)));
+        sends.push_back(detail::release_on_complete(std::move(batch_records)));
+        co_await std::move(sends);
+      } else {
+        co_await ttg::device::send<0>(key, std::move(out));
+      }
 #else  // MRA_ENABLE_HOST
       ttg::send<0>(key, std::move(out));
 #endif // MRA_ENABLE_HOST

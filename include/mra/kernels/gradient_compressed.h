@@ -17,6 +17,7 @@
 #include "mra/kernels/reconstruct.h"
 #include "mra/kernels/derivative.h"
 #include "mra/misc/device_batch_pool.h"
+#include "mra/misc/packed_member.h"
 #include "mra/tensor/sparsity.h"
 
 /**
@@ -313,7 +314,9 @@ namespace mra {
 
     /**
      * Launches gradient_derivative_kernel_batched on the entries marshalled into slot
-     * (see submit_gradient_compute_batch_leader), with its scratch from the slot.
+     * (see submit_gradient_compute_batch_leader), with its scratch from the slot. args,
+     * offsets and staged default to the slot's (dev_args, dev_offsets, dev_src); packed
+     * members pass their own (see submit_gradient_compute_packed_leader).
      */
     template <typename T, Dimension NDIM>
     void launch_gradient_derivative_kernel_batched(
@@ -329,9 +332,17 @@ namespace mra {
       size_type K,
       int bc_left,
       int bc_right,
-      ttg::device::Stream stream)
+      ttg::device::Stream stream,
+      GradientDerivativeBatchArg<T, NDIM>* args = nullptr,
+      const size_type* offsets = nullptr,
+      const unsigned char* staged = nullptr)
 #if defined(MRA_HAVE_KERNEL_DEFINITIONS)
     {
+      if (args == nullptr) {
+        args = slot.dev_args;
+        offsets = slot.dev_offsets;
+        staged = slot.dev_src;
+      }
       /* the scratch is the slot's, one region per block of the occupancy-capped grid,
        * see submit_derivative_batch_leader */
       const Dim3 thread_dims = derivative_thread_dims(K);
@@ -344,8 +355,8 @@ namespace mra {
       const size_type grid_x = std::min<size_type>(total, grid_cap);
       T* shared_tmp = pool.template ensure_scratch<T>(slot, static_cast<std::size_t>(grid_cap) * derivative_tmp_size<NDIM>(K));
       CALL_KERNEL((gradient_derivative_kernel_batched<T, NDIM>), grid_x, thread_dims, smem_size, stream,
-                  (slot.dev_args, slot.dev_offsets, num_entries, total, shared_tmp, D,
-                   operators, phi, phibar, quad_x, K, bc_left, bc_right, slot.dev_src));
+                  (args, offsets, num_entries, total, shared_tmp, D,
+                   operators, phi, phibar, quad_x, K, bc_left, bc_right, staged));
       checkSubmit();
     }
 #else
@@ -354,7 +365,8 @@ namespace mra {
 
     /**
      * Launches gradient_spawn_kernel_batched on the members marshalled into slot
-     * (see submit_gradient_compute_batch_leader), with its scratch from the slot.
+     * (see submit_gradient_compute_batch_leader), with its scratch from the slot; args,
+     * offsets and staged as for launch_gradient_derivative_kernel_batched.
      */
     template <typename T, Dimension NDIM>
     void launch_gradient_spawn_kernel_batched(
@@ -364,9 +376,17 @@ namespace mra {
       size_type total,
       size_type K,
       const concepts::TensorView<2> auto& hg,
-      ttg::device::Stream stream)
+      ttg::device::Stream stream,
+      GradientSpawnBatchArg<T, NDIM>* args = nullptr,
+      const size_type* offsets = nullptr,
+      const unsigned char* staged = nullptr)
 #if defined(MRA_HAVE_KERNEL_DEFINITIONS)
     {
+      if (args == nullptr) {
+        args = slot.dev_args;
+        offsets = slot.dev_offsets;
+        staged = slot.dev_src;
+      }
       /* as for the derivatives: the grid capped at occupancy, the scratch the slot's */
       const Dim3 spawn_threads = max_thread_dims(2*K);
       const size_type spawn_smem = transform_shmem_size<T, NDIM>(2*K, std::numeric_limits<size_type>::max());
@@ -378,8 +398,7 @@ namespace mra {
       const size_type spawn_grid = std::min<size_type>(total, spawn_cap);
       T* spawn_tmp = pool.template ensure_scratch<T>(slot, static_cast<std::size_t>(spawn_cap) * reconstruct_tmp_size<NDIM>(K));
       CALL_KERNEL((gradient_spawn_kernel_batched<T, NDIM>), spawn_grid, spawn_threads, spawn_smem,
-                  stream, (slot.dev_args, slot.dev_offsets, num_members, total, spawn_tmp, K, hg,
-                           slot.dev_src));
+                  stream, (args, offsets, num_members, total, spawn_tmp, K, hg, staged));
       checkSubmit();
     }
 #else
@@ -526,6 +545,55 @@ namespace mra {
       submit_grouped_copy<GradientSpawnBatchArg<T, NDIM>>(slot, members, slot.offsets.size(), spawn_pool.device_id, stream);
       launch_gradient_spawn_kernel_batched<T, NDIM>(spawn_pool, slot, static_cast<size_type>(members), total, K, hg, stream);
       spawn_pool.mark_submitted(slot, stream);
+    }
+
+    /**
+     * submit_gradient_compute_batch_leader for members that packed their own records (see
+     * mra/misc/packed_member.h), called with the batch_view of `co_await
+     * ttg::device::coop<Key<NDIM>>(key, deriv_ref, spawn_ref)`: one record per member for
+     * the derivatives (an argument per axis with derivatives, the source keys in its
+     * payload) and one for the spawn (the unfilter flags in its payload); a member without
+     * derivatives or children passes an empty ref there. The keys and flags are at offsets
+     * from the region base, which the kernels take as their staged bytes. Returns the
+     * records of both launches, see PackedRecords.
+     */
+    template <typename T, Dimension NDIM, typename BatchView>
+    PackedRecords submit_gradient_compute_packed_leader(
+      BatchView& batch,
+      GroupedBatchPoolRegistry<GradientDerivativeBatchArg<T, NDIM>>& deriv_registry,
+      GroupedBatchPoolRegistry<GradientSpawnBatchArg<T, NDIM>>& spawn_registry,
+      const Domain<NDIM>& D,
+      const concepts::TensorView<3> auto& operators,
+      const concepts::TensorView<2> auto& phi,
+      const concepts::TensorView<2> auto& phibar,
+      const concepts::TensorView<1> auto& quad_x,
+      const concepts::TensorView<2> auto& hg,
+      size_type K,
+      int bc_left,
+      int bc_right)
+    {
+      using deriv_arg_t = GradientDerivativeBatchArg<T, NDIM>;
+      using spawn_arg_t = GradientSpawnBatchArg<T, NDIM>;
+      if (!batch.is_leader()) return {};
+      BatchRange batch_range("gradient_compute", batch.size());
+      const auto device = ttg::device::current_device();
+      auto& deriv_pool = deriv_registry.get(device);
+      PackedRecords records = submit_packed_batch<deriv_arg_t, 1>(
+        batch, deriv_pool, [&](const PackedBatch& b, auto& slot, ttg::device::Stream stream) {
+          launch_gradient_derivative_kernel_batched<T, NDIM>(
+            deriv_pool, slot, static_cast<size_type>(b.num_args[0]), b.total_items[0], D, operators, phi, phibar,
+            quad_x, K, bc_left, bc_right, stream, reinterpret_cast<deriv_arg_t*>(b.args[0]), b.offsets[0], b.dev);
+        });
+      auto& spawn_pool = spawn_registry.get(device);
+      PackedRecords spawn_records = submit_packed_batch<spawn_arg_t, 2>(
+        batch, spawn_pool, [&](const PackedBatch& b, auto& slot, ttg::device::Stream stream) {
+          launch_gradient_spawn_kernel_batched<T, NDIM>(
+            spawn_pool, slot, static_cast<size_type>(b.num_args[0]), b.total_items[0], K, hg, stream,
+            reinterpret_cast<spawn_arg_t*>(b.args[0]), b.offsets[0], b.dev);
+        });
+      records.reserve(records.size() + spawn_records.size());
+      for (auto& r : spawn_records) records.push_back(std::move(r));
+      return records;
     }
 
   } // namespace detail

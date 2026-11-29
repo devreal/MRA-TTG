@@ -572,6 +572,10 @@ namespace mra {
       const size_type tmp_items = std::max(n_items, batched ? sum_child_items : max_child_items);
       ttg::Buffer<T, DeviceAllocator<T>> tmp;
       ttg::Buffer<work_type, DeviceAllocator<work_type>> work;
+#ifndef MRA_ENABLE_HOST
+      std::optional<detail::PackedMemberBuilder<detail::MulCompressedBatchArg<T, NDIM>>> packer;
+      detail::PackedRecords batch_records; // the leader's, freed once its task completed
+#endif // MRA_ENABLE_HOST
       if (n_items > 0) {
         const auto& hg = functiondata.get_hg();
         const auto& phibar = functiondata.get_phibar();
@@ -583,6 +587,107 @@ namespace mra {
           std::copy(all_work.begin(), all_work.end(), work.host_ptr());
         }
 #ifndef MRA_ENABLE_HOST
+        /* batched, this worker packs the member's record: the manager only fills in the
+         * device addresses after select (see mra/misc/packed_member.h) */
+        if (batched && detail::pack_members_on_workers()) {
+          using arg_t = detail::MulCompressedBatchArg<T, NDIM>;
+          auto& p = packer.emplace();
+          const std::uint32_t work_base = p.payload(all_work.data(), all_work.size() * sizeof(work_type));
+          const std::uint32_t tmp_buf = p.buffer(tmp);
+          const size_type tmp_size = multiply_compressed_tmp_size<NDIM>(K);
+          /* the views are made as current_view() and slot_view() make them; point() replaces
+           * their host addresses by offsets into buffers, completed on the device */
+          auto tensor_field = [&](arg_t& arg, auto& view, const auto& tensor) {
+            if (tensor.buffer().size() == 0) {
+              view.storage_ref() = nullptr;
+            } else {
+              p.point(arg, view, p.buffer(tensor.buffer()), 0);
+            }
+          };
+          auto slot_field = [&](arg_t& arg, auto& view, const combined_type& node, int s) {
+            p.point(arg, view, p.buffer(node.buffer()), node.slot_offset(s));
+          };
+          node_type no_node;
+          const view_type none = no_node.coeffs().current_view();
+          std::array<view_type, num_children> out_arr;
+          std::array<const combined_type*, num_children> out_node{};
+
+          /* step 1 at the key */
+          for (size_type c = 0; c < num_children; ++c) {
+            if (out_slot[c] < 0) continue;
+            out_node[c] = !layout.task[c] ? &packed : (two ? &scratch : &down);
+          }
+          auto out_views = [&]<std::size_t... I>(std::index_sequence<I...>, auto&& view_at) {
+            return std::array<view_type, num_children>{view_at(I)...};
+          };
+          constexpr auto children = std::make_index_sequence<num_children>{};
+          p.add_arg(0, n_items,
+                    arg_t(key, anode.coeffs().current_view(), bnode.coeffs().current_view(), s_in.slot_view(s_slot),
+                          result.coeffs().current_view(),
+                          out_views(children, [&](size_type c) {
+                            return out_node[c] ? out_node[c]->slot_view(out_slot[c]) : none;
+                          }),
+                          work_base, NA, nullptr),
+                    [&](arg_t& a) {
+                      tensor_field(a, std::get<1>(a), anode.coeffs());
+                      tensor_field(a, std::get<2>(a), bnode.coeffs());
+                      slot_field(a, std::get<3>(a), s_in, s_slot);
+                      tensor_field(a, std::get<4>(a), result.coeffs());
+                      for (size_type c = 0; c < num_children; ++c) {
+                        if (out_node[c]) slot_field(a, std::get<5>(a)[c], *out_node[c], out_slot[c]);
+                      }
+                      p.record_offset(a, std::get<6>(a));
+                      p.point(a, std::get<8>(a), tmp_buf, 0);
+                    });
+          /* step 2 at every child with work items, each with its own part of tmp */
+          size_type child_tmp = 0;
+          for (size_type c = 0; c < num_children; ++c) {
+            const size_type n_child_items = (two && layout.task[c]) ? child_layout[c].work.size() : 0;
+            if (n_child_items == 0) continue;
+            auto grand_node = [&](size_type g) -> const combined_type* {
+              if (grand_slot[c][g] < 0) return nullptr;
+              return grand_down[c][g] ? &down : &packed;
+            };
+            p.add_arg(1, n_child_items,
+                      arg_t(key.child_at(c), a_child[c]->coeffs().current_view(), b_child[c]->coeffs().current_view(),
+                            scratch.slot_view(out_slot[c]), packed.slot_view(child_result_slot[c]),
+                            out_views(children, [&](size_type g) {
+                              const combined_type* n = grand_node(g);
+                              return n ? n->slot_view(grand_slot[c][g]) : none;
+                            }),
+                            work_base + work_offset[c] * sizeof(work_type), NA, nullptr),
+                      [&](arg_t& a) {
+                        tensor_field(a, std::get<1>(a), a_child[c]->coeffs());
+                        tensor_field(a, std::get<2>(a), b_child[c]->coeffs());
+                        slot_field(a, std::get<3>(a), scratch, out_slot[c]);
+                        slot_field(a, std::get<4>(a), packed, child_result_slot[c]);
+                        for (size_type g = 0; g < num_children; ++g) {
+                          if (const combined_type* n = grand_node(g)) slot_field(a, std::get<5>(a)[g], *n, grand_slot[c][g]);
+                        }
+                        p.record_offset(a, std::get<6>(a));
+                        p.point(a, std::get<8>(a), tmp_buf, child_tmp * tmp_size);
+                      });
+            child_tmp += n_child_items;
+          }
+
+          /* the sparsity of the outputs, to their device buffers */
+          {
+            const size_type n_result = result.coeffs().dim(0);
+            auto [off, bytes] = p.payload(n_result);
+            detail::sparsity_to_bytes(result.coeffs().sparsity(), reinterpret_cast<detail::SparsityState*>(bytes), n_result);
+            p.copy(off, n_result, p.buffer(result.coeffs().buffer()), 0);
+          }
+          for (combined_type* node : {&packed, &down, &scratch}) {
+            if (node->empty()) continue;
+            const std::uint32_t buf = p.buffer(node->buffer());
+            for (size_type s = 0; s < node->num_slots(); ++s) {
+              const std::uint32_t off = p.payload(node->slot_sparsity_data(s), node->slot_count(s));
+              p.copy(off, node->slot_count(s), buf, node->slot_offset(s) * sizeof(T));
+            }
+          }
+          p.finalize();
+        }
+
         auto input = ttg::device::Input(db, hg.buffer(), phibar.buffer(), phi.buffer(), quad_x.buffer(), tmp);
         if (!batched) input.add(work);
         for (const cnode_type* n : {&anode, &bnode}) if (!n->empty()) input.add(n->coeffs().buffer());
@@ -595,7 +700,17 @@ namespace mra {
         if (!down.empty()) input.add(down.buffer());
         if (!scratch.empty()) input.add(scratch.buffer());
         co_await ttg::device::select(input);
+
+        if (packer) {
+          const detail::PackedMemberRef& ref = packer->resolve();
+          auto& D = *db.current_device_ptr();
+          auto batch = co_await ttg::device::coop<key_type>(key, ref);
+          batch_records = detail::submit_multiply_compressed_2level_packed_leader<T, NDIM>(batch, *batch_pool, D, hg.current_view(),
+                                                                           phibar.current_view(), phi.current_view(),
+                                                                           quad_x.current_view(), K);
+        } else
 #endif // MRA_ENABLE_HOST
+        {
         auto& D = *db.current_device_ptr();
         node_type no_node; // the view of a child without output
         const view_type none = no_node.coeffs().current_view();
@@ -672,6 +787,7 @@ namespace mra {
                                                        l.n_items, K, l.tmp, ttg::device::current_stream());
           }
         }
+        } // not packed by the member
       }
 
       /* the balance task sends empty nodes where a factor has none at the key of a next
@@ -712,6 +828,7 @@ namespace mra {
       if (!emit_keys.empty()) sends.push_back(ttg::device::broadcast<PACKED>(std::move(emit_keys), std::move(packed)));
       if (!down_keys.empty()) sends.push_back(ttg::device::broadcast<S>(std::move(down_keys), std::move(down)));
       if (!balance.empty()) sends.push_back(ttg::device::send<BALANCE>(key, std::move(balance)));
+      if (!batch_records.empty()) sends.push_back(detail::release_on_complete(std::move(batch_records)));
       co_await std::move(sends);
 #else  // MRA_ENABLE_HOST
       ttg::send<OUT>(key, std::move(result));

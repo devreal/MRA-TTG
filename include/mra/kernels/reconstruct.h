@@ -9,6 +9,7 @@
 #include <iostream>
 
 #include "mra/misc/device_batch_pool.h"
+#include "mra/misc/packed_member.h"
 #include "mra/tensor/sparsitymanager.h"
 #include "mra/misc/key.h"
 #include "mra/misc/maxk.h"
@@ -937,6 +938,29 @@ namespace mra {
                                                    total2, K, false, hg, stream);
       }
       pool.mark_submitted(slot, stream);
+    }
+
+    /**
+     * submit_reconstruct_batch_leader for members that packed their own records (one
+     * argument each, launch group 0, see mra/misc/packed_member.h), called with the
+     * batch_view of `co_await ttg::device::coop<Key<NDIM>>(key, ref)`.
+     */
+    template <typename T, Dimension NDIM, typename BatchView>
+    PackedRecords submit_reconstruct_packed_leader(
+      BatchView& batch,
+      GroupedBatchPoolRegistry<ReconstructBatchArg<T, NDIM>>& registry,
+      size_type K,
+      bool accumulate_NS,
+      const concepts::TensorView<2> auto& hg)
+    {
+      using arg_t = ReconstructBatchArg<T, NDIM>;
+      if (!batch.is_leader()) return {};
+      BatchRange batch_range("reconstruct", batch.size());
+      auto& pool = registry.get(ttg::device::current_device());
+      return submit_packed_batch<arg_t, 1>(batch, pool, [&](const PackedBatch& b, auto& slot, ttg::device::Stream stream) {
+        launch_reconstruct_kernel_batched<T, NDIM>(pool, slot, reinterpret_cast<arg_t*>(b.args[0]), b.offsets[0],
+                                                   b.num_args[0], b.total_items[0], K, accumulate_NS, hg, stream);
+      });
     }
 
   } // namespace detail

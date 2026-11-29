@@ -7,6 +7,7 @@
 #include "mra/misc/types.h"
 #include "mra/misc/platform.h"
 #include "mra/misc/device_batch_pool.h"
+#include "mra/misc/packed_member.h"
 #include "mra/ops/functions.h"
 #include "mra/tensor/sparsity.h"
 #include "mra/tensor/tensorview.h"
@@ -221,6 +222,31 @@ namespace mra {
       launch_transform_functions_kernel_batched<T, NDIM>(slot.dev_args, slot.dev_offsets, static_cast<size_type>(nb),
                                                          total_nonzero, U, K, stream);
       pool.mark_submitted(slot, stream);
+    }
+
+    /**
+     * submit_transform_functions_batch_leader for members that packed their own records
+     * (one argument each, launch group 0, with the output's sparsity bytes; see
+     * mra/misc/packed_member.h), called with the batch_view of `co_await
+     * ttg::device::coop<Key<NDIM>>(key, ref)`. U is the same for every member of a batch
+     * (see the batch matcher in mra/tasks/transform.h). Returns the records, see
+     * PackedRecords.
+     */
+    template <typename T, Dimension NDIM, typename BatchView>
+    PackedRecords submit_transform_functions_packed_leader(
+      BatchView& batch,
+      GroupedBatchPoolRegistry<TransformFunctionsBatchArg<T, NDIM>>& registry,
+      const T* U,
+      size_type K)
+    {
+      using arg_t = TransformFunctionsBatchArg<T, NDIM>;
+      if (!batch.is_leader()) return {};
+      BatchRange batch_range("transform_functions", batch.size());
+      auto& pool = registry.get(ttg::device::current_device());
+      return submit_packed_batch<arg_t, 1>(batch, pool, [&](const PackedBatch& b, auto&, ttg::device::Stream stream) {
+        launch_transform_functions_kernel_batched<T, NDIM>(reinterpret_cast<arg_t*>(b.args[0]), b.offsets[0],
+                                                           b.num_args[0], b.total_items[0], U, K, stream);
+      });
     }
 
   } // namespace detail

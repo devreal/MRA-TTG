@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <ttg.h>
@@ -215,6 +216,9 @@ namespace mra {
       bool all_empty = own.empty();
       for (size_type c = 0; c < num_children; ++c) all_empty = all_empty && child[c].empty();
 
+#ifndef MRA_ENABLE_HOST
+      PackedRecords batch_records; // a packed batch leader's, freed once its task completed
+#endif // MRA_ENABLE_HOST
       if (all_empty) {
         apply_child_leaf_info();
         mark_truncated_children_leaf();
@@ -257,7 +261,19 @@ namespace mra {
 #else
         const bool slot_results = false;
 #endif
-        if (!slot_results) {
+        /* batched, this worker packs the member's record (see mra/misc/packed_member.h); the
+         * kernel then writes the sums into sumsq_host, pinned memory of this task */
+#ifndef MRA_ENABLE_HOST
+        const bool pack_member = use_batching && pack_members_on_workers();
+        std::optional<PackedMemberBuilder<CompressBatchArg<T, NDIM>>> packer;
+#else
+        const bool pack_member = false;
+#endif // MRA_ENABLE_HOST
+        std::vector<T, DeviceAllocator<T>> sumsq_host;
+        if (pack_member) {
+          /* the host reads the sums only where it waits for them; scratch in the record otherwise */
+          if (may_truncate) sumsq_host.resize(n_nonzero);
+        } else if (!slot_results) {
           d_sumsq.reset(n_nonzero, may_truncate ? ttg::scope::SyncOut : ttg::scope::Allocate);
         } else if (may_truncate) {
           d_sumsq.reset(n_nonzero, ttg::scope::SyncOut);
@@ -277,8 +293,50 @@ namespace mra {
         }
 
 #ifndef MRA_ENABLE_HOST
+        if (pack_member) {
+          using arg_t = CompressBatchArg<T, NDIM>;
+          auto& b = packer.emplace();
+          /* the views as current_view()/slot_view() make them; point() replaces their host
+           * addresses by offsets into buffers, completed on the device */
+          auto tensor_field = [&](arg_t& a, auto& view, const auto& tensor) {
+            if (tensor.buffer().size() == 0) {
+              view.storage_ref() = nullptr;
+            } else {
+              b.point(a, view, b.buffer(tensor.buffer()), 0);
+            }
+          };
+          auto source_field = [&](arg_t& a, auto& view, const source_type& src) {
+            if (src.is_slot()) {
+              b.point(a, view, b.buffer(src.combined->buffer()), src.combined->slot_offset(src.slot));
+            } else if (src.node != nullptr) {
+              tensor_field(a, view, src.node->coeffs());
+            } else {
+              view.storage_ref() = nullptr;
+            }
+          };
+          const size_type n = d.dim(0);
+          const size_type kept_off = pack_compress_outputs<T, NDIM>(b, p.coeffs(), d, n,
+                                                                   may_truncate ? &kept_children : nullptr);
+          auto views = [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return std::array<view_type, num_children>{child[I].view()...};
+          }(std::make_index_sequence<num_children>{});
+          const std::uint32_t sumsq_tail = may_truncate ? 0 : b.tail(n_nonzero * sizeof(T));
+          b.add_arg(0, n_nonzero,
+                    arg_t(key, own.view(), p.coeffs().current_view(), d.current_view(), sumsq_host.data(), views,
+                          n, kept_off, trunc_tol, view_type{}, no_child_kept),
+                    [&](arg_t& a) {
+                      source_field(a, std::get<1>(a), own);
+                      tensor_field(a, std::get<2>(a), p.coeffs());
+                      tensor_field(a, std::get<3>(a), d);
+                      for (size_type c = 0; c < num_children; ++c) source_field(a, std::get<5>(a)[c], child[c]);
+                      if (kept_off != no_child_kept) b.record_offset(a, std::get<7>(a));
+                      if (!may_truncate) b.host_record_offset(a, std::get<4>(a), sumsq_tail);
+                    });
+          b.finalize();
+        }
+
         auto input = ttg::device::Input(p.coeffs().buffer(), d.buffer(), hgT.buffer());
-        if (!slot_results) input.add(d_sumsq);
+        if (!slot_results && !pack_member) input.add(d_sumsq);
         if (tmp_size > 0) input.add(tmp_scratch);
         if (pack_child_kept) input.add(child_kept_packed);
         if (own.node != nullptr && !own.node->empty()) input.add(own.node->coeffs().buffer());
@@ -301,7 +359,11 @@ namespace mra {
         const unsigned char* child_kept_ptr = pack_child_kept ? child_kept_packed.current_device_ptr() : nullptr;
 
 #ifndef MRA_ENABLE_HOST
-        if (ctx.enable_batching) {
+        if (pack_member) {
+          const PackedMemberRef& ref = packer->resolve();
+          auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(key, ref);
+          batch_records = submit_compress_packed_leader<T, NDIM>(batch, *ctx.compress_pool, K, ctx.is_ns, hgT_view);
+        } else if (ctx.enable_batching) {
           /* the same batch arguments as do_compress, so its leader serves both */
           const auto* kept_children_ptr = may_truncate ? &kept_children : nullptr;
           auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(key, in_view, coeffs_view, rcoeffs_view,
@@ -324,7 +386,7 @@ namespace mra {
         norms.compute();
 #ifndef MRA_ENABLE_HOST
         if (may_truncate) {
-          if (slot_results) {
+          if (slot_results || pack_member) {
 #if defined(MRA_CHECK_NORMS)
             co_await ttg::device::wait(norms.buffer());
 #else
@@ -344,7 +406,7 @@ namespace mra {
 
         /* mirror the kernel's truncation decision on the host, as do_compress */
         if (may_truncate) {
-          const auto* d_sumsq_arr = d_sumsq.host_ptr();
+          const auto* d_sumsq_arr = pack_member ? sumsq_host.data() : d_sumsq.host_ptr();
           size_type pos = 0;
           for (auto it = sparsity.begin_nonzero(); it != sparsity.end_nonzero(); ++it, ++pos) {
             const size_type i = *it;
@@ -375,6 +437,7 @@ namespace mra {
           sends.push_back(select_send_up<num_children>(key, std::move(kept), children, "compress_combined-kept"));
         }
         if (any_kept) sends.push_back(ttg::device::send<out_terminal_id>(key, std::move(result)));
+        if (!batch_records.empty()) sends.push_back(release_on_complete(std::move(batch_records)));
         co_await std::move(sends);
 #else
         if (parent_covered) {
@@ -388,7 +451,9 @@ namespace mra {
 #endif
       } else {
 #ifndef MRA_ENABLE_HOST
-        co_await ttg::device::forward(ttg::device::send<out_terminal_id>(key, std::move(result)));
+        auto sends = ttg::device::forward(ttg::device::send<out_terminal_id>(key, std::move(result)));
+        if (!batch_records.empty()) sends.push_back(release_on_complete(std::move(batch_records)));
+        co_await std::move(sends);
 #else
         ttg::send<out_terminal_id>(key, std::move(result));
 #endif

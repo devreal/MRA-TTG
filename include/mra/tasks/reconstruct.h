@@ -3,6 +3,7 @@
 
 #include <ttg.h>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <vector>
 #include <iostream>
@@ -293,6 +294,50 @@ namespace detail {
       }(std::make_index_sequence<mra::Key<NDIM>::num_children()>{});
 
 #ifndef MRA_ENABLE_HOST
+      /* batched, this worker packs the member's record (see mra/misc/packed_member.h): its
+       * argument and the sparsity bytes of the outputs */
+      std::optional<detail::PackedMemberBuilder<detail::ReconstructBatchArg<T, NDIM>>> packer;
+      if (enable_reconstruct_batching && detail::pack_members_on_workers()) {
+        using arg_t = detail::ReconstructBatchArg<T, NDIM>;
+        auto& b = packer.emplace();
+        /* the views as current_view() makes them; point() replaces their host addresses by
+         * offsets into buffers, completed on the device */
+        auto tensor_field = [&](arg_t& a, auto& view, const auto& tensor) {
+          if (tensor.buffer().size() == 0) {
+            view.storage_ref() = nullptr;
+          } else {
+            b.point(a, view, b.buffer(tensor.buffer()), 0);
+          }
+        };
+        /* structural N, as submit_reconstruct_batch_leader takes it */
+        const size_type n = result.empty() ? ns.coeffs().dim(0) : result.coeffs().dim(0);
+        auto push_sparsity = [&](const auto& coeffs) {
+          if (coeffs.buffer().size() == 0) return;
+          auto [off, bytes] = b.payload(n);
+          detail::sparsity_to_bytes(coeffs.sparsity(), reinterpret_cast<detail::SparsityState*>(bytes), n);
+          b.copy(off, n, b.buffer(coeffs.buffer()), 0);
+        };
+        for (std::size_t c = 0; c < mra::Key<NDIM>::num_children(); ++c) push_sparsity(r_arr[c].coeffs());
+        if (!result.empty()) push_sparsity(result.coeffs());
+        if (!ns.empty()) push_sparsity(ns.coeffs());
+        auto r_views = [&]<std::size_t... Is>(std::index_sequence<Is...>){
+          return std::array{(r_arr[Is].coeffs().current_view())...};
+        }(std::make_index_sequence<mra::Key<NDIM>::num_children()>{});
+        b.add_arg(0, n_nonzero,
+                  arg_t(key, node.coeffs().current_view(), from_parent.coeffs().current_view(), r_views,
+                        result.coeffs().current_view(), ns.coeffs().current_view(), n),
+                  [&](arg_t& a) {
+                    tensor_field(a, std::get<1>(a), node.coeffs());
+                    tensor_field(a, std::get<2>(a), from_parent.coeffs());
+                    for (std::size_t c = 0; c < mra::Key<NDIM>::num_children(); ++c) {
+                      tensor_field(a, std::get<3>(a)[c], r_arr[c].coeffs());
+                    }
+                    tensor_field(a, std::get<4>(a), result.coeffs());
+                    tensor_field(a, std::get<5>(a), ns.coeffs());
+                  });
+        b.finalize();
+      }
+
       // pick apart the array of r's into individual buffers for the kernel
       auto inputs = [&]<std::size_t... Is>(std::index_sequence<Is...>){
         return ttg::device::Input(hg.buffer(), (r_arr[Is].coeffs().buffer())...);
@@ -344,7 +389,14 @@ namespace detail {
       }
 #endif // MRA_CHECK_NORMS
 #ifndef MRA_ENABLE_HOST
-      if (enable_reconstruct_batching) {
+      if (packer) {
+        const detail::PackedMemberRef& ref = packer->resolve();
+        auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(key, ref);
+        /* the leader frees the members' records once its stream work completed */
+        auto batch_records = detail::submit_reconstruct_packed_leader<T, NDIM>(batch, *reconstruct_pool, K,
+                                                                              accumulate_NS, hg_view);
+        if (!batch_records.empty()) sends.push_back(detail::release_on_complete(std::move(batch_records)));
+      } else if (enable_reconstruct_batching) {
         // key travels through coop() since reconstruct_kernel_impl reads
         // key.level() -- see the batching-support comment in
         // kernels/reconstruct.h. node_view/from_parent_view/r_ptrs/result_view

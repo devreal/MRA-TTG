@@ -18,6 +18,7 @@
 #include "mra/kernels/transform.h"
 #include "mra/kernels/fcube_for_mul.h"
 #include "mra/misc/device_batch_pool.h"
+#include "mra/misc/packed_member.h"
 
 /**
  * Kernels for the product of functions given in compressed form, fused with the
@@ -697,6 +698,37 @@ namespace mra {
                                                            slot.dev_src, stream);
       }
       pool.mark_submitted(slot, stream);
+    }
+
+    /**
+     * submit_multiply_compressed_2level_batch_leader for members that packed their own
+     * records (see mra/misc/packed_member.h), called with the batch_view of `co_await
+     * ttg::device::coop<Key<NDIM>>(key, ref)`: launch group 0 holds step 1 of every member,
+     * group 1 step 2. The work items are in the records, at offsets from the region base.
+     */
+    template <typename T, Dimension NDIM, typename BatchView>
+    PackedRecords submit_multiply_compressed_2level_packed_leader(
+      BatchView& batch,
+      GroupedBatchPoolRegistry<MulCompressedBatchArg<T, NDIM>>& registry,
+      const Domain<NDIM>& D,
+      const concepts::TensorView<2> auto& hg,
+      const concepts::TensorView<2> auto& phibar,
+      const concepts::TensorView<2> auto& phi,
+      const concepts::TensorView<1> auto& quad_x,
+      size_type K)
+    {
+      using arg_t = MulCompressedBatchArg<T, NDIM>;
+      if (!batch.is_leader()) return {};
+      BatchRange batch_range("multiply_compressed_2level", batch.size());
+      auto& pool = registry.get(ttg::device::current_device());
+      return submit_packed_batch<arg_t, 1>(batch, pool, [&](const PackedBatch& b, auto&, ttg::device::Stream stream) {
+        for (std::uint32_t g = 0; g < 2; ++g) {
+          if (b.total_items[g] == 0) continue;
+          launch_multiply_compressed_kernel_batched<T, NDIM>(reinterpret_cast<arg_t*>(b.args[g]), b.offsets[g],
+                                                             b.num_args[g], b.total_items[g], D, hg, phibar, phi,
+                                                             quad_x, false, K, b.dev, stream);
+        }
+      });
     }
 
   } // namespace detail
