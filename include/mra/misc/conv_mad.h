@@ -1378,12 +1378,21 @@ namespace mra {
     /// cached norms tensor (Available) or the tensor it assembles (Owned, `norms[j]`, see
     /// make_norms_tensor()), with the assembly's shared tables and norms1d added once.
     /// No result may carry level_work or be Pending; all must share one table.
+    /// level_work/items_buf: the level table this task generates itself (see
+    /// try_get_level_table()), or nullptr
     void add_chunk_op_buffers(ttg::device::Input& input, const std::vector<OpResult>& res,
-                              const std::vector<DenseTensor<T, 4>*>& norms) const {
+                              const std::vector<DenseTensor<T, 4>*>& norms,
+                              detail::LevelOp1DTable<T, NDIM>* level_work,
+                              ttg::Buffer<GenerateOp1DItem<T>>& items_buf) const {
       if (res.empty()) return;
       const auto* table = res[0].dims[0].table;
-      input.add(table->R.buffer());
-      input.add(table->S.buffer());
+      if (level_work) {
+        if (table != level_work) throw std::logic_error("add_chunk_op_buffers: generated table does not match");
+        add_generation_buffers(input, level_work, items_buf); // includes the table's R/S/norms1d
+      } else {
+        input.add(table->R.buffer());
+        input.add(table->S.buffer());
+      }
       bool any_owned = false;
       for (std::size_t j = 0; j < res.size(); ++j) {
         assert(res[j].status != Status::Pending && res[j].level_work == nullptr);
@@ -1397,7 +1406,7 @@ namespace mra {
         }
       }
       if (any_owned) {
-        input.add(table->norms1d.buffer());
+        if (!level_work) input.add(table->norms1d.buffer());
         input.add(m_shared_fac.buffer());
         input.add(m_shared_rank.buffer());
         input.add(m_shared_term.buffer());
