@@ -31,10 +31,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <ttg/env.h>
 
 #include "mra/misc/device_batch_pool.h"
 
@@ -96,7 +99,26 @@ namespace mra::detail {
     std::uint32_t dst_off;
   };
 
-  using packed_record_type = std::vector<unsigned char, DeviceAllocator<unsigned char>>;
+  /**
+   * Frees a record. Records come from TTG's size-class pinned pool rather than
+   * DeviceAllocator: every member allocates one on its worker and the leader frees them in
+   * an on_complete callback, and the Umpire pool behind DeviceAllocator serializes all of
+   * that on one process-wide mutex (it showed up as pthread_mutex_lock under finalize()).
+   * The size-class pool serves these from per-thread caches.
+   */
+  struct PackedRecordDeleter {
+    std::size_t bytes = 0;
+    void operator()(unsigned char* p) const noexcept { ttg::detail::pinned_pool().deallocate(p, bytes); }
+  };
+
+  /** a member's record: uninitialized pinned memory, which finalize() writes in full */
+  using packed_record_type = std::unique_ptr<unsigned char[], PackedRecordDeleter>;
+
+  inline packed_record_type make_packed_record(std::size_t bytes) {
+    static_assert(ttg::detail::pinned_pool_t::alignment >= 16, "records need 16-byte alignment");
+    return packed_record_type(static_cast<unsigned char*>(ttg::detail::pinned_pool().allocate(bytes)),
+                              PackedRecordDeleter{bytes});
+  }
 
   /**
    * The records of a batch's members, returned by the leader's submit_packed_batch. The
@@ -278,8 +300,8 @@ namespace mra::detail {
         v += bytes;
         std::memcpy(field, &v, sizeof(v));
       }
-      m_record.resize(bytes + align16(m_tail));
-      unsigned char* r = m_record.data();
+      m_record = make_packed_record(bytes + align16(m_tail));
+      unsigned char* r = m_record.get();
       PackedRecordHeader h{};
       h.bytes = bytes;
       h.num_args = static_cast<std::uint32_t>(m_args.size());
@@ -312,7 +334,7 @@ namespace mra::detail {
 
     /** after select(): writes the device addresses of the buffers into the record */
     const PackedMemberRef& resolve() {
-      auto* ptrs = reinterpret_cast<std::uint64_t*>(m_record.data() + m_ptrs_off);
+      auto* ptrs = reinterpret_cast<std::uint64_t*>(m_record.get() + m_ptrs_off);
       for (std::size_t i = 0; i < m_buffers.size(); ++i) {
         ptrs[i] = m_buffers[i].address(m_buffers[i].buffer);
       }
@@ -423,8 +445,9 @@ namespace mra::detail {
       slot.packed_host = slot.packed.data();
       slot.packed_mapped = static_cast<const unsigned char*>(mapped);
     }
-    /* the records are pinned memory of the same allocator: the kernel reads them at their host
-     * address, which holds with unified addressing; checked once */
+    /* the records are pinned memory (the size-class pool draws its slabs from TTG's pinned
+     * QuickPool): the kernel reads them at their host address, which holds with unified
+     * addressing; checked once */
     static const bool same_address = [&] {
       void* mapped = nullptr;
 #if defined(MRA_ENABLE_CUDA)
