@@ -42,10 +42,10 @@ namespace mra {
   {
     bool check = true;
     bool all_zero = true;
-    Batch batch = mramap.begin() != mramap.end() ? mramap.begin()->first.batch() : 0; // assume all keys in MRA map have the same batch as MADNESS key
+    FunctionGroup batch = mramap.begin() != mramap.end() ? mramap.begin()->first.group() : 0; // assume all keys in MRA map have the same batch as MADNESS key
     int num_functions = 0;
     if (mramap.begin() != mramap.end()) {
-      batch = mramap.begin()->first.batch();
+      batch = mramap.begin()->first.group();
       num_functions = mramap.begin()->second.count();
     }
 

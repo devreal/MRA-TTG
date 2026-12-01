@@ -18,7 +18,7 @@ void print_incomplete_tasks() {
 
 template<typename T, mra::Dimension NDIM>
 void test_pcr(std::size_t N, std::size_t K,
-              int num_batches, int max_level,
+              int num_groups, int max_level,
               int seed, int initial_level,
               T root_radius, T expnt,
               T domain_size, bool print_dot)
@@ -32,7 +32,7 @@ void test_pcr(std::size_t N, std::size_t K,
     srand48(seed);
   }
 
-  auto pmap = make_procmap<NDIM>(N, num_batches);
+  auto pmap = make_procmap<NDIM>(N, num_groups);
   auto dmap = make_devicemap<NDIM>(pmap);
 
   ttg::Edge<mra::Key<NDIM>, void> project_control;
@@ -43,8 +43,8 @@ void test_pcr(std::size_t N, std::size_t K,
   // define N Gaussians
   //std::cout << "Defining " << N << " Gaussians with initial level "
   //          << initial_level << " and seed " << seed
-  //          << " in " << pmap.batch_manager()->num_batches() << " batches" << std::endl;
-  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.batch_manager());
+  //          << " in " << pmap.group_manager()->num_groups() << " batches" << std::endl;
+  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.group_manager());
   auto gaussians_view = gaussians->current_view(); // host view
   // T expnt = 1000.0;
   for (int i = 0; i < gaussians->num_functions(); ++i) {
@@ -60,10 +60,10 @@ void test_pcr(std::size_t N, std::size_t K,
 
   if (seed == 0) {
     std::cout << N << " Gaussians with expnt " << 1500
-              << " in " << gaussians->num_batches() << " batches, "
+              << " in " << gaussians->num_groups() << " batches, "
               << gaussians->num_local_functions() << " of "
               << N << " functions are local in "
-              << gaussians->num_local_batches() << " local batches" << std::endl;
+              << gaussians->num_local_groups() << " local batches" << std::endl;
   }
 
   // put it into a buffer
@@ -102,7 +102,7 @@ void test_pcr(std::size_t N, std::size_t K,
     auto norms_view = norms.current_view();
     for (size_type i = 0; i < norms_view.size(); ++i) {
       if (std::abs(norms_view[i]) > 1e-12) {
-        std::cout << "Final norm " << i << " in batch " << key.batch() << " : " << norms_view[i] << " (expected < 1e-12)" << std::endl;
+        std::cout << "Final norm " << i << " in batch " << key.group() << " : " << norms_view[i] << " (expected < 1e-12)" << std::endl;
       }
     }
   }, ttg::edges(norm_result), ttg::edges(), "norm-check");
@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
   int cores   = opt.parse("-c", -1); // -1: use all cores
   int initial_level = opt.parse("-i", 0); // initial level for the Gaussian functions, default is using a heuristic
   int seed    = opt.parse("-s", norand ? 0 : 5551212); // seed for random number generator, 0 for deterministic
-  int num_batches = opt.parse("-b", 0); // batch size for the test, default is 0 (select automatically)
+  int num_groups = opt.parse("-b", 0); // batch size for the test, default is 0 (select automatically)
   double root_radius = opt.parse("-r", 2.0); // radius of the root domain cube
   double expnt = opt.parse("-e", 1500.0); // default: 1000.0
   double domain_size = opt.parse("-d", 6.0); // size of the domain cube [-d,d]
@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
    * with the first key it receives. We need to find a way to do that automatically outside of make_project.
    */
   for (int i = 0; i < nrep; ++i) {
-    test_pcr<double, 3>(N, K, num_batches, max_level, seed, initial_level, root_radius, expnt, domain_size, print_dot);
+    test_pcr<double, 3>(N, K, num_groups, max_level, seed, initial_level, root_radius, expnt, domain_size, print_dot);
   }
 
   mra::finalize();

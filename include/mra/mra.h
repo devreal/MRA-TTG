@@ -8,7 +8,7 @@
 #include "mra/kernels.h"
 #include "mra/tasks.h"
 
-#include "mra/misc/batching.h"
+#include "mra/misc/function_groups.h"
 #include "mra/misc/conv_mad.h"
 #include "mra/misc/gl.h"
 #include "mra/misc/hash.h"

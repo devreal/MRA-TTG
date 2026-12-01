@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <ttg.h>
-#include "mra/misc/batching.h"
+#include "mra/misc/function_groups.h"
 #include "mra/misc/key.h"
 #include "mra/misc/types.h"
 #include "mra/tensor/functionnode.h"
@@ -56,7 +56,7 @@ namespace mra {
   private:
     struct Impl {
       size_type size = 0;
-      std::shared_ptr<const BatchLayout> layout;   // of the stored functions, null if never stored
+      std::shared_ptr<const FunctionGroupLayout> layout;   // of the stored functions, null if never stored
       map_type nodes;
       std::mutex mtx;
 
@@ -107,8 +107,8 @@ namespace mra {
     /// number of functions
     size_type size() const { return m_impl->size; }
 
-    /// the batches of the functions, as stored (null before the first store)
-    const std::shared_ptr<const BatchLayout>& layout() const { return m_impl->layout; }
+    /// the groups of the functions, as stored (null before the first store)
+    const std::shared_ptr<const FunctionGroupLayout>& layout() const { return m_impl->layout; }
 
     /// number of nodes held by this process
     size_type num_local_nodes() const { return m_impl->nodes.size(); }
@@ -127,19 +127,19 @@ namespace mra {
 
     /**
      * Store the nodes arriving on `in`. The vector must be empty (or have been
-     * fed without `keep` in the same graph) and takes the size `N` and the batches
-     * of `layout` (by default one batch of all functions).
+     * fed without `keep` in the same graph) and takes the size `N` and the groups
+     * of `layout` (by default one group of all functions).
      * The task is a deferred writer: it takes the nodes over once all other
      * consumers of `in` are done with them, without copying.
      */
     template <typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
     auto make_store(ttg::Edge<key_type, node_type>& in, size_type N, const std::string& name = "store",
                     ProcMap procmap = {}, DeviceMap devicemap = {},
-                    std::shared_ptr<const BatchLayout> layout = nullptr) {
+                    std::shared_ptr<const FunctionGroupLayout> layout = nullptr) {
       if (!empty()) {
         throw std::runtime_error(name + ": FunctionVector must be empty before storing into it");
       }
-      if (!layout) layout = std::make_shared<const BatchLayout>(BatchLayout::even(N, 1));
+      if (!layout) layout = std::make_shared<const FunctionGroupLayout>(FunctionGroupLayout::even(N, 1));
       if (layout->num_functions() != N) {
         throw std::runtime_error(name + ": the layout must have N functions");
       }
@@ -161,9 +161,9 @@ namespace mra {
     }
 
     /**
-     * Feed the stored nodes, of all batches, into `out` once `control` fires at the
-     * root key of batch 0 (as make_start sends it; the roots of other batches are
-     * ignored, so the vector does not depend on the batches of the graph's start).
+     * Feed the stored nodes, of all groups, into `out` once `control` fires at the
+     * root key of group 0 (as make_start sends it; the roots of other groups are
+     * ignored, so the vector does not depend on the groups of the graph's start).
      * Without `keep`, the nodes are taken out of the vector now, while the graph is
      * built. With `keep`, they are put back after all consumers of `out` are done
      * with them, so the vector is unchanged.
@@ -189,9 +189,9 @@ namespace mra {
       ttg::Edge<int, void> source_e(name + "-source");
       ttg::Edge<key_type, node_type> forward_e(name + "-forward");
 
-      /* every process sends its own nodes, of all batches: one source task per process */
+      /* every process sends its own nodes, of all groups: one source task per process */
       auto dispatch_tt = ttg::make_tt([](const key_type& key) {
-        if (key.batch() != 0) return;
+        if (key.group() != 0) return;
         const int nproc = ttg::default_execution_context().size();
         for (int p = 0; p < nproc; ++p) ttg::sendk<0>(p);
       }, ttg::edges(control), ttg::edges(source_e), name + "-dispatch", {"control"}, {"source"});

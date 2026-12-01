@@ -113,31 +113,31 @@ namespace mra {
       }
     }
 
-    /** the index in the set of the first function of a batch */
+    /** the index in the set of the first function of a group */
     template <typename FunctionSet>
-    size_type batch_offset(const FunctionSet& fns, Batch b) {
+    size_type group_offset(const FunctionSet& fns, FunctionGroup b) {
       size_type offset = 0;
-      for (Batch c = 0; c < b; ++c) offset += fns.batchman()->batch_size(c);
+      for (FunctionGroup c = 0; c < b; ++c) offset += fns.groupman()->group_size(c);
       return offset;
     }
 
     /**
-     * The block of U, over all input and output functions, for the functions of batch b: its
-     * rows of b's input functions and columns of b's output functions. Each batch transforms
-     * its own functions, so U must not couple the functions of another batch into b's outputs.
+     * The block of U, over all input and output functions, for the functions of group b: its
+     * rows of b's input functions and columns of b's output functions. Each group transforms
+     * its own functions, so U must not couple the functions of another group into b's outputs.
      */
     template <typename T, typename FunctionSetIn, typename FunctionSetOut>
-    mra::DenseTensor<T, 2> batch_block(const mra::DenseTensor<T, 2>& U, const FunctionSetIn& fns_in,
-                                       const FunctionSetOut& fns_out, Batch b, const std::string& name) {
+    mra::DenseTensor<T, 2> group_block(const mra::DenseTensor<T, 2>& U, const FunctionSetIn& fns_in,
+                                       const FunctionSetOut& fns_out, FunctionGroup b, const std::string& name) {
       const size_type N = U.dim(0), M = U.dim(1);
-      const size_type i0 = batch_offset(fns_in, b), n = fns_in.batchman()->batch_size(b);
-      const size_type j0 = batch_offset(fns_out, b), m = fns_out.batchman()->batch_size(b);
+      const size_type i0 = group_offset(fns_in, b), n = fns_in.groupman()->group_size(b);
+      const size_type j0 = group_offset(fns_out, b), m = fns_out.groupman()->group_size(b);
       const T* u = U.buffer().host_ptr();
       for (size_type i = 0; i < N; ++i) {
         if (i >= i0 && i < i0 + n) continue;
         for (size_type j = j0; j < j0 + m; ++j) {
           if (u[i*M + j] != T(0))
-            throw std::runtime_error(name + ": U couples the functions of another batch into this one");
+            throw std::runtime_error(name + ": U couples the functions of another group into this one");
         }
       }
       mra::DenseTensor<T, 2> block(std::array<size_type, 2>{n, m});
@@ -147,10 +147,10 @@ namespace mra {
       return block;
     }
 
-    /* U arrives at the root of each batch on U_in, sized for the batch, or, if U_fixed is given,
-     * is sent there by the dispatch task: with several batches U_fixed is over the functions of
-     * all and each root gets its batch's block (batch_block), the transform is block-diagonal in
-     * the batches. The propagate tasks pass U on to the children that receive input nodes. */
+    /* U arrives at the root of each group on U_in, sized for the group, or, if U_fixed is given,
+     * is sent there by the dispatch task: with several groups U_fixed is over the functions of
+     * all and each root gets its group's block (group_block), the transform is block-diagonal in
+     * the groups. The propagate tasks pass U on to the children that receive input nodes. */
     template <typename T, Dimension NDIM, typename FunctionSetIn, typename FunctionSetOut,
               typename ProcMap, typename DeviceMap>
     auto make_transform_impl(const std::shared_ptr<FunctionSetIn>& fns_in,
@@ -203,7 +203,7 @@ namespace mra {
       ttg::send<1>(key, node);
 #endif // MRA_ENABLE_HOST
       if (key.level() == 0 && U_fixed) {
-        matrix_type U = batch_block<T>(*U_fixed, *fns_in, *fns_out, key.batch(), name);
+        matrix_type U = group_block<T>(*U_fixed, *fns_in, *fns_out, key.group(), name);
 #ifndef MRA_ENABLE_HOST
         sends.push_back(ttg::device::send<2>(key, std::move(U)));
 #else  // MRA_ENABLE_HOST
@@ -379,8 +379,8 @@ namespace mra {
     }
 #ifndef MRA_ENABLE_HOST
     if (enable_batching) {
-      /* the tasks of a batch of functions share U: its block when there are several */
-      transform_tt->set_batch_matcher([](const mra::Key<NDIM>& a, const mra::Key<NDIM>& b) { return a.batch() == b.batch(); },
+      /* the tasks of a group of functions share U: its block when there are several */
+      transform_tt->set_batch_matcher([](const mra::Key<NDIM>& a, const mra::Key<NDIM>& b) { return a.group() == b.group(); },
                                       max_batch_size);
     }
 #endif // MRA_ENABLE_HOST
@@ -411,12 +411,12 @@ namespace mra {
     if (U->dim(0) != fns_in->num_functions() || U->dim(1) != fns_out->num_functions()) {
       throw std::runtime_error(name + ": U must be (number of input functions) x (number of output functions)");
     }
-    if (fns_in->num_batches() != fns_out->num_batches()) {
-      throw std::runtime_error(name + ": the input and output must have the same number of batches");
+    if (fns_in->num_groups() != fns_out->num_groups()) {
+      throw std::runtime_error(name + ": the input and output must have the same number of groups");
     }
-    /* each batch transforms its own functions: refuse a U that couples batches now, not in a task */
-    for (Batch b = 0; fns_in->num_batches() > 1 && b < Batch(fns_in->num_batches()); ++b) {
-      (void)detail::batch_block<T>(*U, *fns_in, *fns_out, b, name);
+    /* each group transforms its own functions: refuse a U that couples groups now, not in a task */
+    for (FunctionGroup b = 0; fns_in->num_groups() > 1 && b < FunctionGroup(fns_in->num_groups()); ++b) {
+      (void)detail::group_block<T>(*U, *fns_in, *fns_out, b, name);
     }
     return detail::make_transform_impl<T, NDIM>(fns_in, fns_out, K, ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 2>>(),
                                                 U, in, out, name, procmap, devicemap);

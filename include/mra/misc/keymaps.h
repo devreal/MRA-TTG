@@ -10,7 +10,7 @@ namespace mra {
   /**
    * A pmap that spatially decomposes the domain and by default slightly overdcomposes to attempt to load balance
    *
-   * This is the legacy keymap. For batching, use BatchedPartitionKeymap and make_procmap()/make_devicemap().
+   * This is the legacy keymap. For grouping, use GroupedPartitionKeymap and make_procmap()/make_devicemap().
    */
   template <Dimension NDIM>
   class PartitionKeymap {

@@ -1,7 +1,7 @@
 #ifndef HAVE_MRA_FUNCTIONSET_H
 #define HAVE_MRA_FUNCTIONSET_H
 
-#include "mra/misc/batching.h"
+#include "mra/misc/function_groups.h"
 #include "mra/misc/types.h"
 #include "mra/misc/platform.h"
 #include "mra/misc/key.h"
@@ -16,10 +16,10 @@ namespace mra {
   /**
    * A set of functions that can be evaluated in parallel.
    * Given a key, the FunctionSet returns a view of the functions
-   * that belong to the batch encoded in the key.
+   * that belong to the group encoded in the key.
    *
    */
-  template <typename FunctionType, typename BatchManager>
+  template <typename FunctionType, typename GroupManager>
   class FunctionSet {
 
   public:
@@ -30,31 +30,31 @@ namespace mra {
     using function_type = FunctionType;
 
   private:
-    tensor_type                    m_tensor;     // Number of batches for this function set
-    std::shared_ptr<BatchManager> m_batchman;   // Batch Manager for this function set
+    tensor_type                    m_tensor;     // Number of groups for this function set
+    std::shared_ptr<GroupManager> m_groupman;   // group manager for this function set
 
-    static size_type accumulate_local_batch_sizes(const std::shared_ptr<BatchManager>& batchman) {
-      // Default implementation assumes each batch has the same size
+    static size_type accumulate_local_group_sizes(const std::shared_ptr<GroupManager>& groupman) {
+      // Default implementation assumes each group has the same size
       size_type size = 0;
-      batchman->foreach_local_batch([&](Batch batch){
-        size += batchman->batch_size(batch);
+      groupman->foreach_local_group([&](FunctionGroup group){
+        size += groupman->group_size(group);
         return true; // continue iterating
       });
       return size;
     }
 
-    size_type offset_for_batch(Batch batch) const {
-      // a batch manager with a global layout (BatchLayout) knows the offset of each batch
-      if constexpr (requires { m_batchman->offset(batch); }) {
-        return m_batchman->offset(batch);
+    size_type offset_for_group(FunctionGroup group) const {
+      // a group manager with a global layout (FunctionGroupLayout) knows the offset of each group
+      if constexpr (requires { m_groupman->offset(group); }) {
+        return m_groupman->offset(group);
       }
-      // otherwise the functions of the local batches are stored one after the other
+      // otherwise the functions of the local groups are stored one after the other
       size_type offset = 0;
-      m_batchman->foreach_local_batch([&](Batch b) {
-        if (b == batch) {
+      m_groupman->foreach_local_group([&](FunctionGroup b) {
+        if (b == group) {
           return false; // stop iterating
         }
-        offset += m_batchman->batch_size(b);
+        offset += m_groupman->group_size(b);
         return true; // continue iterating
       });
       return offset;
@@ -62,26 +62,26 @@ namespace mra {
 
   public:
 
-    FunctionSet(std::shared_ptr<BatchManager> batchman)
-    : m_tensor(batchman->num_functions())
-    , m_batchman(std::move(batchman))
+    FunctionSet(std::shared_ptr<GroupManager> groupman)
+    : m_tensor(groupman->num_functions())
+    , m_groupman(std::move(groupman))
     { }
 
-    /// Returns the number of batches for this function set
+    /// Returns the number of groups for this function set
     size_type num_functions() const {
-      return m_batchman->num_functions();
+      return m_groupman->num_functions();
     }
 
-    size_type num_batches() const {
-      return m_batchman->num_batches();
+    size_type num_groups() const {
+      return m_groupman->num_groups();
     }
 
-    size_type num_local_batches() const {
-      return m_batchman->num_local_batches();
+    size_type num_local_groups() const {
+      return m_groupman->num_local_groups();
     }
 
     size_type num_local_functions() const {
-      return accumulate_local_batch_sizes(m_batchman);
+      return accumulate_local_group_sizes(m_groupman);
     }
 
     /**
@@ -89,7 +89,7 @@ namespace mra {
      */
     template<Dimension NDIM>
     size_type num_functions(const Key<NDIM>& key) const {
-      return m_batchman->batch_size(key.batch());
+      return m_groupman->group_size(key.group());
     }
 
     /**
@@ -100,16 +100,16 @@ namespace mra {
     }
 
     /**
-     * Returns the index, in the whole set, of the first function of the key's batch, e.g., to
+     * Returns the index, in the whole set, of the first function of the key's group, e.g., to
      * pick the per-function data (operators) of the functions of a node.
      */
     template<Dimension NDIM>
     size_type global_offset(const Key<NDIM>& key) const {
-      if constexpr (requires { m_batchman->offset(key.batch()); }) {
-        return m_batchman->offset(key.batch());
+      if constexpr (requires { m_groupman->offset(key.group()); }) {
+        return m_groupman->offset(key.group());
       }
       size_type offset = 0;
-      for (Batch b = 0; b < key.batch(); ++b) offset += m_batchman->batch_size(b);
+      for (FunctionGroup b = 0; b < key.group(); ++b) offset += m_groupman->group_size(b);
       return offset;
     }
 
@@ -119,7 +119,7 @@ namespace mra {
     template<Dimension NDIM>
     const view_type current_view(const Key<NDIM>& key) const {
       // Default implementation returns the current view for the key
-      size_type offset = offset_for_batch(key.batch());
+      size_type offset = offset_for_group(key.group());
 
       //std::cout << "Current view for key " << key << " at offset " << offset << std::endl;
 
@@ -130,17 +130,17 @@ namespace mra {
     template<Dimension NDIM>
     const view_type host_view(const Key<NDIM>& key) const {
       // Default implementation returns the host view for the key
-      size_type offset = offset_for_batch(key.batch());
+      size_type offset = offset_for_group(key.group());
 
       // view at proper offset
       return view_type(m_tensor.buffer().host_ptr() + offset, {num_functions(key)});
     }
 
     /**
-     * Returns the batch manager of this function set.
+     * Returns the group manager of this function set.
      */
-    const std::shared_ptr<BatchManager>& batchman() const {
-      return m_batchman;
+    const std::shared_ptr<GroupManager>& groupman() const {
+      return m_groupman;
     }
 
     /**
@@ -151,16 +151,16 @@ namespace mra {
     }
   };
 
-  template<typename FunctionType, typename BatchManager>
-  std::shared_ptr<FunctionSet<FunctionType, BatchManager>>
-  make_functionset(const std::shared_ptr<BatchManager>& batchman) {
-    return std::make_shared<FunctionSet<FunctionType, BatchManager>>(batchman);
+  template<typename FunctionType, typename GroupManager>
+  std::shared_ptr<FunctionSet<FunctionType, GroupManager>>
+  make_functionset(const std::shared_ptr<GroupManager>& groupman) {
+    return std::make_shared<FunctionSet<FunctionType, GroupManager>>(groupman);
   }
 
   template<typename FunctionType>
-  std::shared_ptr<FunctionSet<FunctionType, SimpleBatchManager>>
+  std::shared_ptr<FunctionSet<FunctionType, SimpleGroupManager>>
   make_functionset(size_type num_functions) {
-    return std::make_shared<FunctionSet<FunctionType, SimpleBatchManager>>(SimpleBatchManager(num_functions));
+    return std::make_shared<FunctionSet<FunctionType, SimpleGroupManager>>(SimpleGroupManager(num_functions));
   }
 
 } // namespace mra

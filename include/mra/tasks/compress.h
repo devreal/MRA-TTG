@@ -96,7 +96,7 @@ namespace detail {
     const bool enable_compress_batching = mra::batching_enabled();
     // Total function count across the whole FunctionSet -- fixed for this
     // operation's entire run (unlike a single node's N, which varies with
-    // key.batch()). Used to size the batch leader's sparsity-byte staging
+    // key.group()). Used to size the batch leader's sparsity-byte staging
     // buffer to a fixed upper bound (max_batch_size * 2 * total_functions)
     // so it never needs to grow after its first allocation.
     const size_type total_functions = fns->num_functions();

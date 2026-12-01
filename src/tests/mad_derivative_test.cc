@@ -281,7 +281,7 @@ void test_derivative(std::size_t N, size_type K, int axis_a, int axis_b, T preci
                                                                       reconstruct_result,
                                                                       derivative_result;
 
-  auto gaussians = make_functionset<Gaussian<T, NDIM>>(pmap.batch_manager());
+  auto gaussians = make_functionset<Gaussian<T, NDIM>>(pmap.group_manager());
   auto gaussians_view = gaussians->current_view(); // host view
 
   std::map<Key<NDIM>, FunctionsReconstructedNode<T, NDIM>> project_result_map;

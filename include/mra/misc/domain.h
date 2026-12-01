@@ -130,7 +130,7 @@ namespace mra {
         /// @param[in] pt point in simulation coordinates
         /// @param[in] n the level of the box
         template <typename T>
-        SCOPE Key<NDIM> sim_to_key(Batch b, const Coordinate<T,NDIM>& pt, Level n) const {
+        SCOPE Key<NDIM> sim_to_key(FunctionGroup b, const Coordinate<T,NDIM>& pt, Level n) const {
             static_assert(std::is_same<T,double>::value || std::is_same<T,float>::value, "Domain data only for float or double");
             assert(initialized);
             std::array<Translation,NDIM> l;

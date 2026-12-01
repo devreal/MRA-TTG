@@ -100,17 +100,17 @@ auto compute_conv_madness(size_type N, std::vector<std::shared_ptr<real_convolut
 
 
 template<typename T, mra::Dimension NDIM>
-void test_convolution(int num_batches, std::size_t N, size_type K, T precision, int max_level,
+void test_convolution(int num_groups, std::size_t N, size_type K, T precision, int max_level,
                      T verification_precision, std::vector<std::shared_ptr<real_convolution_t>>& mad_convs, bool print_dot) {
   auto functiondata = mra::FunctionData<T,NDIM>(K);
   auto functiondata2 = mra::FunctionData<T,NDIM>(2*K);
 
 
-  auto pmap = make_procmap<NDIM>(N, num_batches);
+  auto pmap = make_procmap<NDIM>(N, num_groups);
   auto dmap = make_devicemap<NDIM>(pmap);
 
   // define N Gaussians, don't instantiate
-  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.batch_manager());
+  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.group_manager());
 
   mra::GaussianConvolutionOperator<T, NDIM> op(mad_convs);
 
@@ -267,8 +267,8 @@ int main(int argc, char **argv) {
   int cores   = opt.parse("-c", -1); // -1: use all cores
   int log_precision = opt.parse("-p", 6); // default: 1e-6
   int max_level = opt.parse("-l", -1);
-  //int num_batches = opt.parse("-b", 1); // batch size for the test, default is 0 (select automatically)
-  int num_batches = 1; // for now the check only support num_batches=1, which means all functions are in the same batch. We will enable num_batches>1 later, which will require some changes in the test code to handle multiple batches and also changes in the MRA code to support convolution with functions in different batches (e.g., by doing batch-wise convolution and then merging results).
+  //int num_groups = opt.parse("-b", 1); // batch size for the test, default is 0 (select automatically)
+  int num_groups = 1; // for now the check only support num_groups=1, which means all functions are in the same batch. We will enable num_groups>1 later, which will require some changes in the test code to handle multiple batches and also changes in the MRA code to support convolution with functions in different batches (e.g., by doing batch-wise convolution and then merging results).
   int op_rank = opt.parse("-r", 1); // number of times to repeat the test for timing purposes
   int num_ops = opt.parse("-O", 1); // number of operators to use in the convolution, default is 1
   Length = opt.parse("-d", Length);
@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
                 << std::endl;
     }
 
-    test_convolution<double, 3>(num_batches, N, K, precision, max_level,
+    test_convolution<double, 3>(num_groups, N, K, precision, max_level,
                               std::pow(10, -verification_log_precision), mad_convs, print_dot);
 
   }

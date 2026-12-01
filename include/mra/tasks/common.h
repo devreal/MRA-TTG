@@ -72,7 +72,7 @@ namespace mra{
    * Example:
    *
    * ```
-   *   auto gaussians = ttg::make_functionset<Gaussian<T, NDIM>, NDIM>(pmap.batch_manager());
+   *   auto gaussians = ttg::make_functionset<Gaussian<T, NDIM>, NDIM>(pmap.group_manager());
    *   auto start = make_start(gaussians, project_control);
    *   ttg::execute();
    *   if (ttg::default_execution_context().rank() == 0) {
@@ -84,8 +84,8 @@ namespace mra{
   auto make_start(std::shared_ptr<Functions>& functions,
                   ttg::Edge<mra::Key<NDIM>, void>& ctl) {
     auto func = [functions]() {
-      for (Batch batch = 0; batch < functions->num_batches(); ++batch) {
-        ttg::sendk<0>(mra::Key<NDIM>(batch, 0));
+      for (FunctionGroup group = 0; group < functions->num_groups(); ++group) {
+        ttg::sendk<0>(mra::Key<NDIM>(group, 0));
       }
     };
     return ttg::make_tt<void>(func, ttg::edges(), edges(ctl), "start", {}, {"control"});

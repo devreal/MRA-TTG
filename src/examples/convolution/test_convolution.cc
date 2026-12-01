@@ -15,7 +15,7 @@ using real_function_t = madness::Function<double, 3>;
 
 template<typename T, mra::Dimension NDIM>
 void test_convolution(int nrep, int N, int K, int Nop,
-                      int num_batches, int seed,
+                      int num_groups, int seed,
                       int max_level, int initial_level,
                       T precision,
                       T root_radius, T expnt,
@@ -26,7 +26,7 @@ void test_convolution(int nrep, int N, int K, int Nop,
   D[0].set_cube(-domain_size, domain_size);
   bool is_ns = true;
 
-  auto pmap = make_procmap<NDIM>(N, num_batches);
+  auto pmap = make_procmap<NDIM>(N, num_groups);
   auto dmap = make_devicemap<NDIM>(pmap);
 
   srand48(5551212); // for reproducible results
@@ -38,7 +38,7 @@ void test_convolution(int nrep, int N, int K, int Nop,
   ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>> norm_result;
 
   // define N Gaussians
-  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.batch_manager());
+  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.group_manager());
   auto gaussians_view = gaussians->current_view(); // host view
   // T expnt = 1000.0;
   for (int i = 0; i < gaussians->num_functions(); ++i) {
@@ -146,7 +146,7 @@ int main(int argc, char **argv) {
   int max_level = opt.parse("-l", -1);
   int initial_level = opt.parse("-i", 2);
   bool norand = opt.exists("-norand");
-  int num_batches = opt.parse("-b", 0); // batch size for the test, default is 0 (select automatically)
+  int num_groups = opt.parse("-b", 0); // batch size for the test, default is 0 (select automatically)
   int seed = opt.parse("-s", norand ? 0 : 5551212); // seed for random number generator, 0 for deterministic
   double root_radius = opt.parse("-r", 2.0); // radius of the root domain cube
   int domain = opt.parse("-d", 6);
@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
 
   mra::initialize(argc, argv, cores);
 
-  test_convolution<double, 3>(nrep, N, K, Nop, num_batches, seed,
+  test_convolution<double, 3>(nrep, N, K, Nop, num_groups, seed,
                               max_level, initial_level, std::pow(10, -log_precision),
                               root_radius, expnt_arg, domain, print_dot);
 

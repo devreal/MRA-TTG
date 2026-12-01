@@ -820,7 +820,7 @@ namespace mra {
      *
      * `total_functions` is the whole FunctionSet's total function count
      * (fixed for this operation's entire run, unlike any single member's own
-     * structural N, which varies with key.batch()) -- used only to size the
+     * structural N, which varies with key.group()) -- used only to size the
      * sparsity-byte staging pool's first allocation to a fixed upper bound
      * (max_batch_size * 2 * total_functions), so, like the *BatchArg and
      * offsets pools above, it never needs to grow after that.

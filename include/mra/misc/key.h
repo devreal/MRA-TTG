@@ -22,7 +22,7 @@ namespace mra {
         enum class Direction {Left = -1, Right = 1};
 
     private:
-        Batch b;  // = 0; used for batching functions in the same union node
+        FunctionGroup b;  // = 0; the function group: its functions share the union node
         Level n;  // = 0; cannot default initialize if want to be POD
         std::array<Translation,NDIM> l; // = {}; ditto
 
@@ -50,18 +50,18 @@ namespace mra {
         /// Move constructor default is OK
         constexpr Key(Key<NDIM>&& key) = default;
 
-        /// Construct from batch, level and translation
-        constexpr SCOPE Key(Batch b, Level n, const std::array<Translation,NDIM>& l)
+        /// Construct from group, level and translation
+        constexpr SCOPE Key(FunctionGroup b, Level n, const std::array<Translation,NDIM>& l)
         : b(b), n(n), l(l)
         { }
 
-        /// Construct from batch and level with translation=0
-        constexpr SCOPE Key(Batch b, Level n)
+        /// Construct from group and level with translation=0
+        constexpr SCOPE Key(FunctionGroup b, Level n)
         : b(b), n(n), l({0})
         { }
 
-        // Construct from batch and MADNESS key
-        Key(Batch b, const madness::Key<NDIM>& mad_key)
+        // Construct from group and MADNESS key
+        Key(FunctionGroup b, const madness::Key<NDIM>& mad_key)
         : b(b)
         , n(mad_key.level())
         {
@@ -112,8 +112,8 @@ namespace mra {
         /// Translation (each element 0, 1, ..., 2**level-1)
         SCOPE const std::array<Translation,NDIM>& translation() const {return l;}
 
-        /// Batch number (used for batching functions in the same union node)
-        SCOPE Batch batch() const {return b;}
+        /// function group index (functions of a group share the union node)
+        SCOPE FunctionGroup group() const {return b;}
 
         /// Parent key
 
@@ -259,7 +259,7 @@ namespace mra {
         SCOPE constexpr Key<NDIM> step(Dimension axis, int width) const {
             std::array<Translation, NDIM> l = translation();
             l[axis] += width;
-            return Key<NDIM>(batch(), level(), l);
+            return Key<NDIM>(group(), level(), l);
         }
 
         SCOPE bool is_ancestor_of(const Key<NDIM>& other) const {
@@ -279,7 +279,7 @@ namespace mra {
             assert(n == other.n);
             std::array<Translation,NDIM> l = this->l;
             for (Dimension d = 0; d < NDIM; ++d) l[d] -= other.l[d];
-            return Key(batch(), n, l);
+            return Key(group(), n, l);
         }
 
         SCOPE size_type distsq() const {
@@ -329,7 +329,7 @@ namespace mra {
 
     template <Dimension NDIM>
     std::ostream& operator<<(std::ostream& s, const Key<NDIM>& key) {
-        s << "Key<" << int(NDIM) << ">[" << key.batch() << "](" << int(key.level()) << "," << key.translation() << ")";
+        s << "Key<" << int(NDIM) << ">[" << key.group() << "](" << int(key.level()) << "," << key.translation() << ")";
         return s;
     }
 }

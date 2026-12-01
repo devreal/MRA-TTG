@@ -28,7 +28,7 @@ void test(std::size_t N, std::size_t K, int max_level) {
   ttg::Edge<mra::Key<NDIM>, mra::FunctionsReconstructedNode<T, NDIM>> derivative_result;
 
   // define N Gaussians
-  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.batch_manager());
+  auto gaussians = make_functionset<mra::Gaussian<T, NDIM>>(pmap.group_manager());
   auto gaussians_view = gaussians->current_view(); // host view
   for (int i = 0; i < gaussians->num_local_functions(); ++i) {
     T expnt = 1500 + 1500*drand48();

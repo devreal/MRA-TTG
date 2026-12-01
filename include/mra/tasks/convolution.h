@@ -64,10 +64,10 @@ namespace mra {
         // so packing them 7 bits at a time silently overlaps/truncates data,
         // and batch (originally placed at bit 48) gets shifted out entirely
         // by the two translation loops (6 * 7 = 42 bit total shift).
-        HashValue hashvalue = mulhash(HashValue(0), source.batch());
+        HashValue hashvalue = mulhash(HashValue(0), source.group());
         hashvalue = mulhash(hashvalue, source.level());
         for (Dimension d=0; d<NDIM; d++) hashvalue = mulhash(hashvalue, source.translation()[d]);
-        hashvalue = mulhash(hashvalue, dest.batch());
+        hashvalue = mulhash(hashvalue, dest.group());
         hashvalue = mulhash(hashvalue, dest.level());
         for (Dimension d=0; d<NDIM; d++) hashvalue = mulhash(hashvalue, dest.translation()[d]);
         return hashvalue;
@@ -312,7 +312,7 @@ namespace mra {
     const bool enable_conv_batching = mra::batching_enabled();
     // Total function count across the whole FunctionSet -- fixed for this
     // operation's entire run (unlike a single node's N, which varies with
-    // key.batch()). Used to size each batch leader's sparsity-byte staging
+    // key.group()). Used to size each batch leader's sparsity-byte staging
     // buffer to a fixed upper bound so it never needs to grow after its
     // first allocation.
     const size_type total_functions = fns->num_functions();
@@ -971,7 +971,7 @@ namespace mra {
       if (!in_node.empty()) {
 
         // for fixed distance, the 2nd arg to get_op needs to be mra::Key<NDIM>(key.level(), {0, 0, 0})
-        mra::Key<NDIM> op_disp(key.batch(), key.level(), {0, 0, 0});
+        mra::Key<NDIM> op_disp(key.group(), key.level(), {0, 0, 0});
 #ifdef MRA_ENABLE_HOST
         auto op_data = op.get_op(key.level(), op_disp);
 #else

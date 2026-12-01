@@ -82,7 +82,7 @@ static vec_t gaussians(madness::World& world, const std::vector<std::pair<double
 
 static auto make_functions(mra::size_type N) {
   auto pmap = mra::make_procmap<NDIM>(N, 1);
-  return mra::make_functionset<mra::Gaussian<T, NDIM>>(pmap.batch_manager());
+  return mra::make_functionset<mra::Gaussian<T, NDIM>>(pmap.group_manager());
 }
 
 /// the tasks of one graph, started at the root key of a single batch
@@ -804,7 +804,7 @@ static void test_concat(madness::World& world, mra::size_type K, vec_t& f, vec_t
 }
 
 /**
- * Batches of functions placed on process groups (BatchLayout, BatchGroups): the layout's
+ * Batches of functions placed on process groups (FunctionGroupLayout, FunctionGroupProcs): the layout's
  * arithmetic, and functions projected in batches of different sizes, held by a FunctionVector
  * on their batches' groups and fed by a graph that starts with a single batch. The Gaussians
  * are normalized, so every norm is 1 up to the projection's precision.
@@ -815,26 +815,26 @@ static void test_batched_function_vector(madness::World& world, mra::size_type K
   /* the layout: offsets, local indices, and groups that partition the processes */
   {
     bool ok = true;
-    const auto layout = mra::BatchLayout::even(10, 4, 3, 0);   // sizes 3 3 2 2 on 3 processes
-    ok = ok && layout.num_functions() == 10 && layout.num_batches() == 4;
-    ok = ok && layout.batch_size(0) == 3 && layout.batch_size(3) == 2 && layout.offset(2) == 6;
+    const auto layout = mra::FunctionGroupLayout::even(10, 4, 3, 0);   // sizes 3 3 2 2 on 3 processes
+    ok = ok && layout.num_functions() == 10 && layout.num_groups() == 4;
+    ok = ok && layout.group_size(0) == 3 && layout.group_size(3) == 2 && layout.offset(2) == 6;
     for (mra::size_type g = 0; g < 10; ++g) {
       const auto [b, l] = layout.locate(g);
-      ok = ok && layout.global_index(b, l) == g && layout.batch_index(g) == mra::size_type(b);
+      ok = ok && layout.global_index(b, l) == g && layout.group_index(g) == mra::size_type(b);
     }
     for (int nb = 1; nb <= 7; ++nb) {   // every process in a group, groups contiguous
-      const mra::BatchGroups groups(nb, 4);
+      const mra::FunctionGroupProcs groups(nb, 4);
       std::vector<int> count(4, 0);
       int prev_last = 0;
-      for (mra::Batch b = 0; b < nb; ++b) {
-        const auto [first, last] = groups.batch_pes(b);
+      for (mra::FunctionGroup b = 0; b < nb; ++b) {
+        const auto [first, last] = groups.group_pes(b);
         ok = ok && first < last && last <= 4 && (nb > 4 ? first >= prev_last - 1 : first == prev_last);
         for (int p = first; p < last; ++p) ++count[p];
         prev_last = last;
       }
       for (int p = 0; p < 4; ++p) ok = ok && (nb <= 4 ? count[p] == 1 : count[p] >= 1);
     }
-    check(ok, "BatchLayout and BatchGroups arithmetic", ok ? 0 : 1, 0);
+    check(ok, "FunctionGroupLayout and FunctionGroupProcs arithmetic", ok ? 0 : 1, 0);
   }
 
   auto domain = make_domain();
@@ -844,9 +844,9 @@ static void test_batched_function_vector(madness::World& world, mra::size_type K
   const int max_level = 0;   // adaptive: make_project takes a positive level as a forced, uniform one
 
   /* nodes go to their batch's group, spread over it by their position */
-  auto group_keymap = [](const std::shared_ptr<mra::BatchLayout>& layout) {
+  auto group_keymap = [](const std::shared_ptr<mra::FunctionGroupLayout>& layout) {
     return [layout](const mra::Key<NDIM>& key) {
-      const auto [first, last] = layout->batch_pes(key.batch());
+      const auto [first, last] = layout->group_pes(key.group());
       const auto anc = key.level() <= 2 ? key : key.parent(key.level() - 2);
       return first + int(anc.hash() % (last - first));
     };
@@ -854,10 +854,10 @@ static void test_batched_function_vector(madness::World& world, mra::size_type K
 
   /* N normalized Gaussians of different widths and centers in nb batches: 3 2 2 (several batches
    * per process), 3 2 (groups of processes on 3 or more), all in one */
-  for (const auto [N, nb] : {std::pair<mra::size_type, mra::Batch>{7, 3}, {5, 2}, {7, 1}}) {
+  for (const auto [N, nb] : {std::pair<mra::size_type, mra::FunctionGroup>{7, 3}, {5, 2}, {7, 1}}) {
     const std::string what = "batched FunctionVector, " + std::to_string(N) + " functions in "
                              + std::to_string(nb) + " batches: ";
-    auto layout = std::make_shared<mra::BatchLayout>(mra::BatchLayout::even(N, nb, nproc, rank));
+    auto layout = std::make_shared<mra::FunctionGroupLayout>(mra::FunctionGroupLayout::even(N, nb, nproc, rank));
     auto fns = mra::make_functionset<mra::Gaussian<T, NDIM>>(layout);
     auto view = fns->current_view();
     for (mra::size_type i = 0; i < N; ++i) {
@@ -887,8 +887,8 @@ static void test_batched_function_vector(madness::World& world, mra::size_type K
     long misplaced = 0, batches_held = 0;
     std::vector<bool> held(nb, false);
     v.for_each_local_node([&](const auto& key, const auto&) {
-      misplaced += !layout->groups().is_member(key.batch(), rank);
-      held[key.batch()] = true;
+      misplaced += !layout->procs().is_member(key.group(), rank);
+      held[key.group()] = true;
     });
     for (bool h : held) batches_held += h;
     world.gop.sum(misplaced);
@@ -908,8 +908,8 @@ static void test_batched_function_vector(madness::World& world, mra::size_type K
       tts.push_back(mra::make_norm(fns, K, fed, norm_e, "norm", group_keymap(layout)));
       tts.push_back(ttg::make_tt([&](const mra::Key<NDIM>& key, const mra::DenseTensor<T, 1>& n) {
         std::lock_guard<std::mutex> lock(m);
-        for (mra::size_type l = 0; l < layout->batch_size(key.batch()); ++l)
-          norms[layout->global_index(key.batch(), l)] = n.current_view().data()[l];
+        for (mra::size_type l = 0; l < layout->group_size(key.group()); ++l)
+          norms[layout->global_index(key.group(), l)] = n.current_view().data()[l];
       }, ttg::edges(norm_e), ttg::edges(), "norm_sink"));
       auto start_fns = make_functions(1);
       auto start = mra::make_start(start_fns, control);
@@ -936,11 +936,11 @@ static void test_batched_vmra(madness::World& world, mra::size_type K, vec_t& v,
   std::string what = "batched vmra, batches";
   for (auto s : sizes) what += " " + std::to_string(s);
   what += ": ";
-  auto layout = std::make_shared<const mra::BatchLayout>(
-                  sizes, mra::BatchGroups(mra::Batch(sizes.size()), nproc), rank);
-  auto fns = mra::make_functionset<mra::Gaussian<T, NDIM>>(std::const_pointer_cast<mra::BatchLayout>(layout));
+  auto layout = std::make_shared<const mra::FunctionGroupLayout>(
+                  sizes, mra::FunctionGroupProcs(mra::FunctionGroup(sizes.size()), nproc), rank);
+  auto fns = mra::make_functionset<mra::Gaussian<T, NDIM>>(std::const_pointer_cast<mra::FunctionGroupLayout>(layout));
   auto keymap = [layout](const mra::Key<NDIM>& key) {
-    const auto [first, last] = layout->batch_pes(key.batch());
+    const auto [first, last] = layout->group_pes(key.group());
     const auto anc = key.level() <= 2 ? key : key.parent(key.level() - 2);
     return first + int(anc.hash() % (last - first));
   };
@@ -959,7 +959,7 @@ static void test_batched_vmra(madness::World& world, mra::size_type K, vec_t& v,
     G.execute();
   }
   long misplaced = 0;
-  fv.for_each_local_node([&](const auto& key, const auto&) { misplaced += !layout->groups().is_member(key.batch(), rank); });
+  fv.for_each_local_node([&](const auto& key, const auto&) { misplaced += !layout->procs().is_member(key.group(), rank); });
   world.gop.sum(misplaced);
   check(misplaced == 0, what + "nodes on their batch's group", misplaced, 0);
   check(fv.layout() == layout, what + "the vector keeps its layout", fv.layout() == layout ? 0 : 1, 0);
@@ -978,8 +978,8 @@ static void test_batched_vmra(madness::World& world, mra::size_type K, vec_t& v,
     auto sink = [&](std::vector<double>& to) {
       return [&](const mra::Key<NDIM>& key, const mra::DenseTensor<T, 1>& r) {
         std::lock_guard<std::mutex> lock(m);
-        for (mra::size_type l = 0; l < layout->batch_size(key.batch()); ++l)
-          to[layout->global_index(key.batch(), l)] = r.current_view().data()[l];
+        for (mra::size_type l = 0; l < layout->group_size(key.group()); ++l)
+          to[layout->global_index(key.group(), l)] = r.current_view().data()[l];
       };
     };
     G.add(ttg::make_tt(sink(norms), ttg::edges(norm_e), ttg::edges(), "norm_sink"));
@@ -1012,20 +1012,20 @@ static void test_batched_ops(madness::World& world, mra::size_type K, real_funct
                              const std::vector<mra::size_type>& sizes) {
   const int nproc = world.size(), rank = world.rank();
   const mra::size_type N = v.size();
-  const mra::Batch nb = mra::Batch(sizes.size());
+  const mra::FunctionGroup nb = mra::FunctionGroup(sizes.size());
   std::string what = "batched ops, batches";
   for (auto s : sizes) what += " " + std::to_string(s);
   what += ": ";
-  const mra::BatchGroups groups(nb, nproc);
-  auto layout = std::make_shared<const mra::BatchLayout>(sizes, groups, rank);
-  auto fns = mra::make_functionset<mra::Gaussian<T, NDIM>>(std::const_pointer_cast<mra::BatchLayout>(layout));
+  const mra::FunctionGroupProcs groups(nb, nproc);
+  auto layout = std::make_shared<const mra::FunctionGroupLayout>(sizes, groups, rank);
+  auto fns = mra::make_functionset<mra::Gaussian<T, NDIM>>(std::const_pointer_cast<mra::FunctionGroupLayout>(layout));
   /* the single function: one batch, and replicated, one in each batch */
-  auto one = std::make_shared<mra::BatchLayout>(mra::BatchLayout::even(1, 1, nproc, rank));
+  auto one = std::make_shared<mra::FunctionGroupLayout>(mra::FunctionGroupLayout::even(1, 1, nproc, rank));
   auto fns_one = mra::make_functionset<mra::Gaussian<T, NDIM>>(one);
   auto fns_rep = mra::make_functionset<mra::Gaussian<T, NDIM>>(
-                   std::make_shared<mra::BatchLayout>(std::vector<mra::size_type>(nb, 1), groups, rank));
+                   std::make_shared<mra::FunctionGroupLayout>(std::vector<mra::size_type>(nb, 1), groups, rank));
   auto keymap = [groups](const mra::Key<NDIM>& key) {
-    const auto [first, last] = groups.batch_pes(key.batch());
+    const auto [first, last] = groups.group_pes(key.group());
     const auto anc = key.level() <= 2 ? key : key.parent(key.level() - 2);
     return first + int(anc.hash() % (last - first));
   };
@@ -1066,8 +1066,8 @@ static void test_batched_ops(madness::World& world, mra::size_type K, real_funct
   /* sum_i v_i U(i,j) with U block-diagonal in the batches */
   {
     madness::Tensor<double> U(N, N);
-    for (mra::Batch b = 0; b < nb; ++b) {
-      const auto o = layout->offset(b), n = layout->batch_size(b);
+    for (mra::FunctionGroup b = 0; b < nb; ++b) {
+      const auto o = layout->offset(b), n = layout->group_size(b);
       for (mra::size_type i = 0; i < n; ++i)
         for (mra::size_type j = 0; j < n; ++j) U(o + i, o + j) = 0.3 + 0.1*double(i) - 0.25*double(j) + (i == j ? 1.0 : 0.0);
     }

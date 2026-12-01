@@ -16,13 +16,13 @@ static double expnt = 1000.0;
 template<typename T, mra::Dimension NDIM>
 void test_derivative(std::size_t N, size_type K, Dimension axis_a, Dimension axis_b, T precision,
                      int max_level, int initial_level,
-                     int num_batches) {
+                     int num_groups) {
   auto functiondata = mra::FunctionData<T,NDIM>(K);
   auto D = std::make_unique<mra::Domain<NDIM>[]>(1);
   D[0].set_cube(-6,6);
 
 
-  auto pmap = make_procmap<NDIM>(N, num_batches);
+  auto pmap = make_procmap<NDIM>(N, num_groups);
   auto dmap = make_devicemap<NDIM>(pmap);
 
   std::array<Slice,NDIM> slices = {Slice(0, K-1), Slice(0, K-1), Slice(0, 2*K-1)};
@@ -36,7 +36,7 @@ void test_derivative(std::size_t N, size_type K, Dimension axis_a, Dimension axi
                                                                       reconstruct_result,
                                                                       derivative_result;
 
-  auto gaussians = make_functionset<Gaussian<T, NDIM>>(pmap.batch_manager());
+  auto gaussians = make_functionset<Gaussian<T, NDIM>>(pmap.group_manager());
   auto gaussians_view = gaussians->current_view(); // host view
 
   for (int i = 0; i < gaussians->num_functions(); ++i) {
@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
   int max_level = opt.parse("-l", -1);
   int domain = opt.parse("-d", 6);
   int initial_level = opt.parse("-i", 0); // initial level for the Gaussian functions
-  int num_batches = opt.parse("-b", 0); // batch size for the test, default is 0 (select automatically)
+  int num_groups = opt.parse("-b", 0); // batch size for the test, default is 0 (select automatically)
   int nrep = opt.parse("-n", 1); // number of repetitions
 
   ttg::initialize(argc, argv, cores);
@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
 
   for (int i = 0; i < nrep; ++i) {
     test_derivative<double, 3>(N, K, axis_a, axis_b, std::pow(10, -log_precision), max_level,
-                              initial_level, num_batches);
+                              initial_level, num_groups);
   }
 
   ttg::finalize();
