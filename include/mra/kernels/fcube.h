@@ -3,6 +3,7 @@
 
 #include "mra/misc/platform.h"
 #include "mra/tensor/tensorview.h"
+#include "mra/functors/functionfunctor.h"
 
 namespace mra{
   /// Make outer product of quadrature points for vectorized algorithms

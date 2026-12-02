@@ -42,6 +42,7 @@
 #include "mra/tensor/functionnorm.h"
 
 #include "mra/functors/gaussian.h"
+#include "mra/functors/cartesian_gaussian.h"
 #include "mra/functors/functionfunctor.h"
 
 #include <ttg.h>

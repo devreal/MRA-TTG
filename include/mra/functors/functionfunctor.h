@@ -100,6 +100,11 @@ namespace mra {
             decltype(std::declval<const functorT>().is_negligible(std::declval<pairT>(),std::declval<double>()));
         template <class functorT, class pairT> using supports_is_negligible =
             ::mra::is_detected<is_negligible_t,functorT,pairT>;
+
+        template <class functorT, class pairT> using must_refine_t =
+            decltype(std::declval<const functorT>().must_refine(std::declval<pairT>(),std::declval<Level>()));
+        template <class functorT, class pairT> using supports_must_refine =
+            ::mra::is_detected<must_refine_t,functorT,pairT>;
     }
 
     template <typename functionT> SCOPE Level initial_level(const functionT& f) {
@@ -111,6 +116,16 @@ namespace mra {
     SCOPE bool is_negligible(const functionT& f, const std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>& box, T thresh) {
         using pairT = std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>;
         if constexpr (detail::supports_is_negligible<functionT,pairT>()) return f.is_negligible(box, thresh);
+        else return false;
+    }
+
+    /// whether the box (at level n) must be refined regardless of the function's coefficients
+    /// there, e.g. near a special point of the function (cf. MADNESS's special points); a
+    /// functor opts in with must_refine(box, n)
+    template <typename functionT, typename T, Dimension NDIM>
+    SCOPE bool must_refine(const functionT& f, const std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>& box, Level n) {
+        using pairT = std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>;
+        if constexpr (detail::supports_must_refine<functionT,pairT>()) return f.must_refine(box, n);
         else return false;
     }
 } // namespace mra

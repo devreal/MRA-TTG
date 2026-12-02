@@ -28,7 +28,7 @@ if (MRA_ENABLE_EXPLICIT_INSTANTIATION)
   # Also what code compiled without nvcc/hipcc links against (see
   # MRA_HAVE_KERNEL_DEFINITIONS in mra/misc/platform.h).
   set(MRA_KERNEL_SOURCES
-    kernels/compress.cc kernels/reconstruct.cc kernels/multiply.cc
+    kernels/compress.cc kernels/reconstruct.cc kernels/multiply.cc kernels/fcoeffs.cc
     kernels/derivative.cc kernels/convolution.cc
     kernels/concat.cc kernels/gaxpy.cc kernels/generate_op1d.cc kernels/gradient_compressed.cc
     kernels/inner_product.cc

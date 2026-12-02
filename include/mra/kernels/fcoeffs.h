@@ -8,6 +8,8 @@
 #include "mra/misc/platform.h"
 #include "mra/ops/functions.h"
 #include "mra/tensor/tensorview.h"
+#include "mra/tensor/child_slice.h"
+#include "mra/functors/functionfunctor.h"
 #include "mra/kernels/fcube.h"
 #include "mra/kernels/transform.h"
 #include "mra/tensor/leafstatus.h"
@@ -237,11 +239,9 @@ namespace mra {
       size_type n_nonzero,
       ttg::device::Stream stream)
 #if !defined(MRA_HAVE_KERNEL_DEFINITIONS)
-  {
-    // the kernel evaluates the user's functor, so the library cannot provide it
-    static_assert(sizeof(Fn) == 0,
-                  "MRA-TTG: projecting a functor (submit_fcoeffs_kernel) must be compiled by nvcc/hipcc");
-  }
+  // the kernel evaluates the user's functor: compiled by nvcc/hipcc, or explicitly instantiated
+  // in the library for its functors (src/kernels/fcoeffs.cc)
+  ;
 #else
   {
     /**

@@ -1259,7 +1259,16 @@ namespace mra {
         if (contributions.empty()) {
           // if we have no contributions to apply, just forward the input to the output
           //std::cout << "ACCUMULATE DISPATCH " << key << " has no contributions, forwarding input to output" << std::endl;
-          send_out(key, in_node, std::integral_constant<std::size_t, 3>{});
+          if (in_node.invalid()) {
+            // the empty placeholder a parent sends for a child without a node (child_empty_nodes):
+            // the adjust-leaf task needs a node of this key with every function zero, its
+            // children leafs (it indexes the child information of each function)
+            mra::FunctionsCompressedNode<T, NDIM> out(key, fns->num_functions(key));
+            out.set_ns();
+            send_out(key, std::move(out), std::integral_constant<std::size_t, 3>{});
+          } else {
+            send_out(key, in_node, std::integral_constant<std::size_t, 3>{});
+          }
         } else if (chunk_size > 0) {
           // split the contributions into chunks of (nearly) equal size, at most chunk_size each
           // unless that would give a Sum task more partial sums than it can select

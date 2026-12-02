@@ -60,7 +60,10 @@ namespace mra {
    * screening (TransformScreening::thresh > 0), output j is left zero at a key below the
    * root if sum_i |U(i,j)| ||in_i|| <= truncate_tol(key) there, a bound on its
    * coefficients (cf. madness::FunctionImpl::vtransform_doit, which screens each
-   * |U(i,j)| ||in_i|| alone). The norms of the input nodes are computed on the device by
+   * |U(i,j)| ||in_i|| alone). The bound on the sum is the tighter criterion: with many
+   * inputs, the terms MADNESS drops one by one can add up to more than the tolerance, so
+   * the screened outputs here are closer to the exact transform than MADNESS's and differ
+   * from them by up to about the tolerance. The norms of the input nodes are computed on the device by
    * the dispatch task. The tree structure is not screened: an output left zero at a key
    * still continues below it where an input it depends on does.
    */
