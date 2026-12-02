@@ -17,6 +17,7 @@
 #include "mra/tensor/functionnorm.h"
 #include "mra/functors/gaussian.h"
 #include "mra/functors/functionfunctor.h"
+#include "mra/misc/batch_size.h"
 
 #include <ttg/serialization/backends.h>
 #include <ttg/serialization/std/array.h>
@@ -37,7 +38,11 @@ namespace mra{
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsReconstructedNode<T, NDIM>> result,
     const char *name = "project",
     ProcMap procmap = {},
-    DeviceMap devicemap = {})
+    DeviceMap devicemap = {},
+    /// data the functors use next to their own members, shared by the set (e.g., the atoms of
+    /// a molecule, see mra::MolecularPotential): selected read-only with the functors, passed
+    /// to their evaluation on the device and to must_refine on the host
+    std::shared_ptr<const mra::DenseTensor<T, 1>> data = {})
   {
     /**
      * We need to track which functions have reached their leaf level at each position in the tree.
@@ -57,12 +62,29 @@ namespace mra{
     };
     auto dispatch_tt = ttg::make_tt<Space>(std::move(dispatch_fn), ttg::edges(control), edges(refine), std::string(name) + "-dispatch");
 
+    /* batching is controlled process-wide (mra/misc/batch_size.h), read once here; the
+     * functors' data, the domain and the quadrature data are the same for every node, so any
+     * two tasks may be batched (a node with a single function, e.g. a potential, would
+     * otherwise launch one thread block per kernel) */
+    using function_type = typename FunctionSetT::function_type;
+    const std::size_t max_batch_size = mra::get_batch_size();
+    const bool enable_batching = mra::batching_enabled();
+    const size_type total_functions = fns->num_functions();
+#ifndef MRA_ENABLE_HOST
+    std::shared_ptr<detail::GroupedBatchPoolRegistry<detail::FcoeffsBatchArg<function_type, T, NDIM>>> batch_pool;
+    if (enable_batching) {
+      batch_pool = detail::shared_pool_registry<detail::FcoeffsBatchArg<function_type, T, NDIM>>(max_batch_size);
+    }
+#else  // MRA_ENABLE_HOST
+    std::nullptr_t batch_pool = nullptr; // never used, only captured
+#endif // MRA_ENABLE_HOST
+
     /* create a non-owning buffer for domain and capture it */
-    auto fn = [&, K, max_level, thresh, truncate_mode, cell_min_width, gl = mra::GLbuffer<T>(), fns, name]
+    auto fn = [&, K, max_level, thresh, truncate_mode, cell_min_width, gl = mra::GLbuffer<T>(), fns, name, data,
+               enable_batching, batch_pool, total_functions]
               (const mra::Key<NDIM>& key, const LeafInfo& leaf_info) -> TASKTYPE {
       using key_type = typename mra::Key<NDIM>;
       using node_type = typename mra::FunctionsReconstructedNode<T, NDIM>;
-      using function_type = typename FunctionSetT::function_type;
 
       size_type N = fns->num_functions(key);
       SparsityInfo sparsity(N, SparsityInfo::InitType::AllNonZero); // start with all non-zero, we'll remove the zero ones as we go
@@ -75,6 +97,7 @@ namespace mra{
       const auto box = db.host_ptr()->template bounding_box<T>(key);
       const auto trunc = mra::truncate_tol(key,thresh,cell_min_width,truncate_mode);
       auto parent_info = leaf_info.current_view();
+      const T* host_data = data ? data->buffer().host_ptr() : nullptr;
 
       /**
        * Classify each function at this node (on the host):
@@ -103,7 +126,7 @@ namespace mra{
           child_info[i] = LeafStatus::Invalid;
           sparsity.remove(i);
         } else if (key.level() < initial_level(fn_host_view[i])
-                   || mra::must_refine<function_type,T,NDIM>(fn_host_view[i], box, key.level())) {
+                   || mra::must_refine<function_type,T,NDIM>(fn_host_view[i], box, key.level(), host_data)) {
           result.set_leaf(i, LeafStatus::Inner);
           child_info[i] = LeafStatus::Inner;
           sparsity.remove(i);
@@ -141,9 +164,15 @@ namespace mra{
 
         /* TODO: cannot do this from a function, had to move it into the main task */
 #ifndef MRA_ENABLE_HOST
-        co_await ttg::device::select(db, gl, fns->buffer(), coeffs.buffer(), phibar.buffer(),
-                                    hgT.buffer(), tmp_scratch, result_norms.buffer(),
-                                    leaf_info.buffer(), result_leaf_info.buffer());
+        if (data) {
+          co_await ttg::device::select(db, gl, fns->buffer(), coeffs.buffer(), phibar.buffer(),
+                                      hgT.buffer(), tmp_scratch, result_norms.buffer(),
+                                      leaf_info.buffer(), result_leaf_info.buffer(), data->buffer());
+        } else {
+          co_await ttg::device::select(db, gl, fns->buffer(), coeffs.buffer(), phibar.buffer(),
+                                      hgT.buffer(), tmp_scratch, result_norms.buffer(),
+                                      leaf_info.buffer(), result_leaf_info.buffer());
+        }
 #endif
         auto coeffs_view      = coeffs.current_view();
         auto phibar_view      = phibar.current_view();
@@ -154,16 +183,32 @@ namespace mra{
         auto  gldata          = gl.current_device_ptr();
         auto leaf_info_view    = leaf_info.current_view();
         auto result_leaf_info_view = result_leaf_info.current_view();
+        const T* data_device = data ? data->current_view().data() : nullptr;
 
-        SparsityManager sparseman(coeffs);
-        sparseman.populate_device_sparsity();
+#ifndef MRA_ENABLE_HOST
+        if (enable_batching) {
+          /* the coefficients' sparsity is pushed by the leader along with the batch; coop()
+           * takes references to the members' arguments, which their frames keep alive */
+          T trunc_tol = trunc;
+          auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(key, fn_view, coeffs_view, leaf_info_view,
+                                                                  result_leaf_info_view, tmp_device, trunc_tol,
+                                                                  coeffs, n_nonzero);
+          detail::submit_fcoeffs_batch_leader<function_type, T, NDIM>(batch, *batch_pool, domain, gldata,
+                                                                      phibar_view, hgT_view, K, thresh,
+                                                                      data_device, total_functions);
+        } else
+#endif // MRA_ENABLE_HOST
+        {
+          SparsityManager sparseman(coeffs);
+          sparseman.populate_device_sparsity();
 
-        /* submit the kernel */
-        submit_fcoeffs_kernel(domain, gldata, fn_view, key, K, tmp_device,
-                              phibar_view, hgT_view, coeffs_view,
-                              thresh, trunc,
-                              leaf_info_view, result_leaf_info_view, n_nonzero,
-                              ttg::device::current_stream());
+          /* submit the kernel */
+          submit_fcoeffs_kernel(domain, gldata, fn_view, key, K, tmp_device,
+                                phibar_view, hgT_view, coeffs_view,
+                                thresh, trunc,
+                                leaf_info_view, result_leaf_info_view, n_nonzero, data_device,
+                                ttg::device::current_stream());
+        }
 
         result_norms.compute();
 
@@ -237,6 +282,11 @@ namespace mra{
     if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) {
       tt->set_devicemap(devicemap);
     }
+#ifndef MRA_ENABLE_HOST
+    if (enable_batching) {
+      tt->set_batch_matcher([](const mra::Key<NDIM>&, const mra::Key<NDIM>&) { return true; }, max_batch_size);
+    }
+#endif // MRA_ENABLE_HOST
 
     auto ins = std::make_tuple(dispatch_tt->template in<0>());
     auto outs = std::make_tuple(tt->template out<1>());

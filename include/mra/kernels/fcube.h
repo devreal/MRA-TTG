@@ -90,7 +90,9 @@ namespace mra{
     size_type K,
     // temporaries
     concepts::TensorView<2> auto& x,
-    concepts::TensorView<2> auto& xvec)
+    concepts::TensorView<2> auto& xvec,
+    // the functor's data (see mra::make_project), nullptr for a functor without
+    const T* data = nullptr)
   {
     if (is_negligible(f, D.template bounding_box<T>(key), truncate_tol)) {
         values = 0.0;
@@ -111,12 +113,18 @@ namespace mra{
       constexpr bool call_2d = (NDIM==2) && std::is_invocable_r<T, decltype(f), T, T>(); // f(x,y)
       constexpr bool call_3d = (NDIM==3) && std::is_invocable_r<T, decltype(f), T, T, T>(); // f(x,y,z)
       constexpr bool call_vec = std::is_invocable<decltype(f), decltype(xvec), T*, int>(); // vector API
-      static_assert(std::is_invocable<decltype(f), decltype(xvec), T*, int>());
-      static_assert(call_coord || call_1d || call_2d || call_3d || call_vec, "no working call");
+      // vector API with the functor's data
+      constexpr bool call_vec_data = std::is_invocable<decltype(f), decltype(xvec), T*, int, const T*>();
+      static_assert(call_vec || call_vec_data);
+      static_assert(call_coord || call_1d || call_2d || call_3d || call_vec || call_vec_data, "no working call");
 
-      if constexpr (call_1d || call_2d || call_3d || call_vec) {
+      if constexpr (call_1d || call_2d || call_3d || call_vec || call_vec_data) {
         make_xvec(x, xvec, std::integral_constant<Dimension, NDIM>{});
-        if constexpr (call_vec) {
+        if constexpr (call_vec_data) {
+          assert(data != nullptr);
+          f(xvec, values.data(), K2NDIM, data);
+        }
+        else if constexpr (call_vec) {
           f(xvec, values.data(), K2NDIM);
         }
         else if constexpr (call_1d || call_2d || call_3d) {

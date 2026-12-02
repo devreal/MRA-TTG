@@ -105,6 +105,12 @@ namespace mra {
             decltype(std::declval<const functorT>().must_refine(std::declval<pairT>(),std::declval<Level>()));
         template <class functorT, class pairT> using supports_must_refine =
             ::mra::is_detected<must_refine_t,functorT,pairT>;
+
+        template <class functorT, class pairT, class dataT> using must_refine_data_t =
+            decltype(std::declval<const functorT>().must_refine(std::declval<pairT>(),std::declval<Level>(),
+                                                                std::declval<const dataT*>()));
+        template <class functorT, class pairT, class dataT> using supports_must_refine_data =
+            ::mra::is_detected<must_refine_data_t,functorT,pairT,dataT>;
     }
 
     template <typename functionT> SCOPE Level initial_level(const functionT& f) {
@@ -127,6 +133,16 @@ namespace mra {
         using pairT = std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>;
         if constexpr (detail::supports_must_refine<functionT,pairT>()) return f.must_refine(box, n);
         else return false;
+    }
+
+    /// the same for a functor with data (see mra::make_project): host_data is the data on the
+    /// host; a functor that takes none is asked without it
+    template <typename functionT, typename T, Dimension NDIM>
+    bool must_refine(const functionT& f, const std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>& box, Level n,
+                     const T* host_data) {
+        using pairT = std::pair<Coordinate<T,NDIM>,Coordinate<T,NDIM>>;
+        if constexpr (detail::supports_must_refine_data<functionT,pairT,T>()) return f.must_refine(box, n, host_data);
+        else return must_refine<functionT,T,NDIM>(f, box, n);
     }
 } // namespace mra
 
