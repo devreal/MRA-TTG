@@ -18,6 +18,7 @@
 #include "mra/functors/gaussian.h"
 #include "mra/functors/functionfunctor.h"
 #include "mra/misc/batch_size.h"
+#include "mra/misc/device_wait.h"
 
 #include <ttg/serialization/backends.h>
 #include <ttg/serialization/std/array.h>
@@ -214,7 +215,7 @@ namespace mra{
 
         /* wait and get is_leaf back */
 #ifndef MRA_ENABLE_HOST
-        co_await ttg::device::wait(result_leaf_info.buffer(), result_norms.buffer());
+        MRA_WAIT_FINAL(result_leaf_info.buffer(), result_norms.buffer());
 #endif
 
         result_norms.verify(); // extracts the norms and stores them in the node

@@ -10,6 +10,7 @@
 #include <ttg.h>
 #include "mra/kernels/project_2level.h"
 #include "mra/misc/batch_size.h"
+#include "mra/misc/device_wait.h"
 #include "mra/misc/domain.h"
 #include "mra/misc/functiondata.h"
 #include "mra/misc/key.h"
@@ -209,8 +210,9 @@ namespace mra {
                                                                      gl.current_device_ptr(), phibar.current_view(),
                                                                      hgT.current_view(), K, thresh, data_device,
                                                                      total_functions);
-        /* status holds the resolved plan once the batch's stream work completed */
-        co_await ttg::device::wait();
+        /* status holds the resolved plan once the batch's stream work completed; the rest of
+         * the task (bookkeeping and sends) runs on a worker */
+        MRA_WAIT_FINAL();
       }
 
       /* a function that ends at the key ends at its children */
