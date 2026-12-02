@@ -2,6 +2,7 @@
 #include "mra/kernels/project_2level.h"
 #include "mra/functors/cartesian_gaussian.h"
 #include "mra/functors/molecular_potential.h"
+#include "mra/functors/guess_density.h"
 
 namespace mra {
 
@@ -71,8 +72,10 @@ namespace mra {
 
   MRA_INSTANTIATE_FCOEFFS(CartesianGaussian<double>)
   MRA_INSTANTIATE_FCOEFFS(MolecularPotential<double>)
+  MRA_INSTANTIATE_FCOEFFS(GuessDensity<double>)
   MRA_INSTANTIATE_FCOEFFS_BATCHED(CartesianGaussian<double>)
   MRA_INSTANTIATE_FCOEFFS_BATCHED(MolecularPotential<double>)
+  MRA_INSTANTIATE_FCOEFFS_BATCHED(GuessDensity<double>)
 
 #undef MRA_INSTANTIATE_FCOEFFS_BATCHED
 

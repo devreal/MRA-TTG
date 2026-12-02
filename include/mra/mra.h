@@ -44,6 +44,7 @@
 #include "mra/functors/gaussian.h"
 #include "mra/functors/cartesian_gaussian.h"
 #include "mra/functors/molecular_potential.h"
+#include "mra/functors/guess_density.h"
 #include "mra/functors/functionfunctor.h"
 
 #include <ttg.h>
