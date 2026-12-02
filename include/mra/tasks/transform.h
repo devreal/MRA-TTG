@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <type_traits>
 #include <array>
 #include <memory>
 #include <optional>
@@ -114,9 +116,28 @@ namespace mra {
       void serialize(Archive& ar, const unsigned int) { serialize(ar); }
     };
 
+    /** a bit per child of a key: bit c is set if child c is not a leaf */
+    template <Dimension NDIM>
+    using child_mask_t = std::conditional_t<(Key<NDIM>::num_children() <= 8), std::uint8_t,
+                         std::conditional_t<(Key<NDIM>::num_children() <= 32), std::uint32_t, std::uint64_t>>;
+
+    /** the children of input function i at in_node that are not leaves, as child_mask_t */
+    template <Dimension NDIM, typename NodeT>
+    child_mask_t<NDIM> child_mask(const NodeT& in_node, size_type i) {
+      static_assert(Key<NDIM>::num_children() <= 64);
+      child_mask_t<NDIM> m = 0;
+      for (int c = 0; c < Key<NDIM>::num_children(); ++c) {
+        if (!in_node.is_child_leaf(i, c)) m |= child_mask_t<NDIM>(child_mask_t<NDIM>(1) << c);
+      }
+      return m;
+    }
+
     /**
      * Determines which output functions have a non-zero node at the key of in_node and
      * which have children below it. NodeT is the input node or its TransformNodeStructure.
+     * Output j is non-zero if U(i,j) != 0 for some non-zero input i, and has child c if
+     * U(i,j) != 0 for some input i whose child c is not a leaf. The node's metadata is read
+     * once per input function; the scan over U then only combines bytes.
      */
     template <typename T, Dimension NDIM, typename NodeT>
     void transform_structure(const NodeT& in_node,
@@ -125,33 +146,64 @@ namespace mra {
                              SparsityInfo& sparsity,
                              const std::vector<T>& normsq = {}, T tol = T(0))
     {
+      using mask_t = child_mask_t<NDIM>;
+      constexpr int num_children = mra::Key<NDIM>::num_children();
       /* with the squared norms of the input functions here, an output is non-zero only if
        * the bound on its norm, sum_i |U(i,j)| ||in_i||, exceeds tol */
       const bool screen = !normsq.empty();
-      std::vector<T> norms, bound;
-      if (screen) {
-        assert(normsq.size() == N);
-        norms.resize(N);
-        for (size_type i = 0; i < N; ++i) norms[i] = std::sqrt(normsq[i]);
-        bound.assign(M, T(0));
-      }
-      std::vector<char> nonzero(M, 0);
-      has_child.assign(M, {});
+      assert(!screen || normsq.size() == N);
+      std::vector<T> bound(screen ? M : 0, T(0));
+      std::vector<unsigned char> nonzero(M, 0);
+      std::vector<mask_t> mask(M, 0);
       for (size_type i = 0; i < N; ++i) {
+        const bool nz = !in_node.is_zero(i);
+        const mask_t cm = child_mask<NDIM>(in_node, i);
+        if (!nz && cm == 0) continue;  // contributes nothing
+        /* branch-free, so that the loops vectorize: a zero U(i,j) adds nothing (|0|*norm is 0) */
+        const T* __restrict Ui = U + i*M;
+        unsigned char* __restrict nzp = nonzero.data();
+        mask_t* __restrict mp = mask.data();
+        const unsigned char nzb = nz ? 1 : 0;
         for (size_type j = 0; j < M; ++j) {
-          if (U[i*M + j] == T(0)) continue;
-          if (!in_node.is_zero(i)) {
-            nonzero[j] = 1;
-            if (screen) bound[j] += std::abs(U[i*M + j]) * norms[i];
-          }
-          for (int c = 0; c < mra::Key<NDIM>::num_children(); ++c) {
-            has_child[j][c] = has_child[j][c] || !in_node.is_child_leaf(i, c);
-          }
+          const mask_t sel = mask_t(0) - mask_t(Ui[j] != T(0));  // all ones if U(i,j) != 0
+          nzp[j] |= nzb & static_cast<unsigned char>(sel);
+          mp[j] |= cm & sel;
+        }
+        if (screen && nz) {
+          const T norm = std::sqrt(normsq[i]);
+          for (size_type j = 0; j < M; ++j) bound[j] += std::abs(Ui[j]) * norm;
         }
       }
+      has_child.resize(M);
       for (size_type j = 0; j < M; ++j) {
+        for (int c = 0; c < num_children; ++c) has_child[j][c] = (mask[j] >> c) & 1;
         if (nonzero[j] && (!screen || bound[j] > tol)) sparsity.set_nonzero(j);
       }
+    }
+
+    /**
+     * The children of in_node below which some output function continues: child c is live
+     * if U(i,j) != 0 for some j and some input i whose child c is not a leaf (the union of
+     * transform_structure's has_child over the outputs). Stops scanning a row of U at its
+     * first non-zero and skips rows that add no child.
+     */
+    template <typename T, Dimension NDIM, typename NodeT>
+    std::array<bool, mra::Key<NDIM>::num_children()> transform_live_children(const NodeT& in_node, const T* U,
+                                                                             size_type N, size_type M) {
+      using mask_t = child_mask_t<NDIM>;
+      constexpr int num_children = mra::Key<NDIM>::num_children();
+      constexpr mask_t all = (num_children == 8 * sizeof(mask_t)) ? mask_t(~mask_t(0))
+                                                                  : mask_t((mask_t(1) << num_children) - 1);
+      mask_t live = 0;
+      for (size_type i = 0; i < N && live != all; ++i) {
+        const mask_t cm = child_mask<NDIM>(in_node, i);
+        if ((cm & ~live) == 0) continue;
+        const T* Ui = U + i*M;
+        if (std::any_of(Ui, Ui + M, [](T u) { return u != T(0); })) live |= cm;
+      }
+      std::array<bool, num_children> result{};
+      for (int c = 0; c < num_children; ++c) result[c] = (live >> c) & 1;
+      return result;
     }
 
     /** the index in the set of the first function of a group */
@@ -346,12 +398,8 @@ namespace mra {
       /* the output functions that continue below each child */
       std::array<bool, num_children> live{};
       if (!skip) {
-        const size_type N = fns_in->num_functions(key), M = fns_out->num_functions(key);
-        SparsityInfo sparsity(M, SparsityInfo::InitType::AllZero);
-        std::vector<std::array<bool, num_children>> has_child;
-        detail::transform_structure<T, NDIM>(in_node, U.buffer().host_ptr(), N, M, has_child, sparsity);
-        for (size_type j = 0; j < M; ++j)
-          for (int c = 0; c < num_children; ++c) live[c] = live[c] || has_child[j][c];
+        live = detail::transform_live_children<T, NDIM>(in_node, U.buffer().host_ptr(),
+                                                        fns_in->num_functions(key), fns_out->num_functions(key));
       }
       std::vector<mra::Key<NDIM>> U_children, skip_children;
       int c = 0;
