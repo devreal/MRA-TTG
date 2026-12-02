@@ -8,6 +8,7 @@
 
 #include "mra/kernels/compress.h"
 #include "mra/kernels/fcoeffs.h"
+#include "mra/kernels/project_2level.h"
 #include "mra/kernels/gaxpy.h"
 #include "mra/kernels/reconstruct.h"
 #include "mra/kernels/multiply.h"

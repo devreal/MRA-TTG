@@ -161,6 +161,19 @@ namespace mra {
       return header_size(slot_count(s)) + num_allocated(s) * K2NDIM;
     }
 
+    /** sets the leaf status of function m of slot s (e.g., once a kernel decided it) */
+    void set_slot_status(size_type s, size_type m, LeafStatus status) { m_slots[s].status[m] = status; }
+
+    /**
+     * Marks function m of slot s zero, keeping its storage (as SparseArrayBase::set_zero), on
+     * the host only: the sparsity bytes on the device must say the same (a kernel zeroed it)
+     */
+    void set_slot_zero(size_type s, size_type m) {
+      auto& st = m_slots[s].sparsity[m];
+      st = static_cast<detail::SparsityState>(static_cast<std::uint8_t>(st)
+                                              & static_cast<std::uint8_t>(detail::SparsityState::ALLOCATED));
+    }
+
     /** the sparsity bytes of slot s, to be copied to the start of the slot on the device */
     const detail::SparsityState* slot_sparsity_data(size_type s) const { return m_slots[s].sparsity.data(); }
 

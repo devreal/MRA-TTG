@@ -12,6 +12,7 @@
 #include "mra/tasks/nonstandard_2level.h"
 #include "mra/tasks/multiply.h"
 #include "mra/tasks/project.h"
+#include "mra/tasks/project_combined.h"
 #include "mra/tasks/norm.h"
 #include "mra/tasks/derivative.h"
 #include "mra/tasks/extract.h"

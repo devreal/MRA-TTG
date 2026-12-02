@@ -1,4 +1,5 @@
 #include "mra/kernels/fcoeffs.h"
+#include "mra/kernels/project_2level.h"
 #include "mra/functors/cartesian_gaussian.h"
 #include "mra/functors/molecular_potential.h"
 
@@ -41,6 +42,19 @@ namespace mra {
       3>(                                                 \
     detail::FcoeffsBatchArg<Fn, double, 3>*,              \
     size_type const*,                                     \
+    size_type,                                            \
+    size_type,                                            \
+    Domain<3> const&,                                     \
+    double const*,                                        \
+    DenseTensorView<double, 2> const&,                    \
+    DenseTensorView<double, 2> const&,                    \
+    size_type,                                            \
+    double,                                               \
+    double const*,                                        \
+    ttg::device::Stream);                                 \
+  template void detail::launch_project2_batched<Fn, double, 3>( \
+    detail::GroupedBatchPool<detail::Project2Arg<Fn, double, 3>>&, \
+    detail::GroupedBatchPool<detail::Project2Arg<Fn, double, 3>>::slot_t&, \
     size_type,                                            \
     size_type,                                            \
     Domain<3> const&,                                     \
