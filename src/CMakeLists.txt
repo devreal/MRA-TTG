@@ -103,17 +103,20 @@ if (HAVE_CUDA)
     target_link_libraries(mra-cuda-base INTERFACE mra::jit-headers mra::jit-runtime)
   endif (MRA_ENABLE_JIT)
 
-  # the device side of the batching support, needed wherever it is used
+  # the device side of the batching support, needed wherever it is used; dense linear algebra
+  # on the device (cuBLAS), CUDA only
   mra_generate_gpu_wrappers(
-    SOURCES ${MRA_KERNEL_SOURCES} kernels/batch_pool.cc
+    SOURCES ${MRA_KERNEL_SOURCES} kernels/batch_pool.cc linalg/localize.cc
     CUDA_OUTPUT_VAR MRA_CUDA_KERNEL_SOURCES
   )
 
+  find_package(CUDAToolkit REQUIRED)
   add_library(mra-cuda STATIC ${MRA_SOURCES} ${MRA_CUDA_KERNEL_SOURCES})
   add_library(mra::cuda ALIAS mra-cuda)
   # Embed resolved device code so downstream links are self-contained
   set_target_properties(mra-cuda PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-  target_link_libraries(mra-cuda PUBLIC mra-cuda-base)
+  target_link_libraries(mra-cuda PUBLIC mra-cuda-base CUDA::cublas)
+  target_compile_definitions(mra-cuda PUBLIC MRA_HAVE_DEVICE_LINALG=1)
 
 endif (HAVE_CUDA)
 
