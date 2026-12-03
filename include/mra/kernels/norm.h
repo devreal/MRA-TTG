@@ -97,25 +97,62 @@ namespace mra {
       T*                             // result norms
     >;
 
+    /// the functions a block of norm_kernel_batched handles at a time
+    inline constexpr unsigned norm_batched_chunk = 64;
+
+    /**
+     * One warp per function of every member: the member is looked up by the warp
+     * (find_member_for_pos_warp), the lanes sum the squares of the function's coefficients
+     * and reduce them in the warp. A block handles norm_batched_chunk consecutive functions
+     * and writes their norms together: with results through the batch slot they go to
+     * mapped host memory, where a separate 8-byte store per function costs a PCIe
+     * transaction each (~150 ns per function, whatever the kernel does otherwise), while
+     * the norms of consecutive functions of a member are adjacent there.
+     */
     template <typename T, Dimension NDIM>
     LAUNCH_BOUNDS(MAX_THREADS_PER_BLOCK)
     GLOBALSCOPE void norm_kernel_batched(
       NormBatchArg<T, NDIM>* args,      // device ptr, size == num_members
       const size_type* member_offsets,  // device ptr, size == num_members+1
       size_type num_members,
-      size_type total_blocks,
+      size_type total,                  // the functions of all members
       size_type K)
     {
-      SHARED size_type member;
-      SHARED size_type local_pos;
-      for (size_type pos = blockIdx.x; pos < total_blocks; pos += gridDim.x) {
-        if (is_team_lead()) {
-          member = find_member_for_pos(member_offsets, num_members, pos, &local_pos);
+#ifdef HAVE_DEVICE_ARCH
+      SHARED T sums[norm_batched_chunk];
+      SHARED T* dsts[norm_batched_chunk];
+      const unsigned lane = thread_id() % MRA_WARP_SIZE;
+      const size_type warps = block_size() / MRA_WARP_SIZE;
+      const size_type warp = thread_id() / MRA_WARP_SIZE;
+      for (size_type base = blockIdx.x*size_type(norm_batched_chunk); base < total;
+           base += size_type(gridDim.x)*norm_batched_chunk) {
+        /* uniform in the warp: every lane takes every branch below that the warp takes */
+        for (size_type i = warp; i < norm_batched_chunk && base + i < total; i += warps) {
+          const size_type pos = base + i;
+          size_type local;
+          const size_type m = find_member_for_pos_warp(member_offsets, num_members, pos, &local);
+          const auto& node = std::get<0>(args[m]); // const: the view is empty where the function is zero
+          const auto f = view_at_warp(node, local);
+          T sum = T(0);
+          if (f.data() != nullptr) {
+            const T* p = f.data();
+            const size_type n = f.size();
+            for (size_type e = lane; e < n; e += MRA_WARP_SIZE) {
+              const auto a = std::abs(p[e]);
+              sum += a*a;
+            }
+            sum = reduce_warp(sum, lane, MRA_WARP_SIZE);
+          }
+          if (lane == 0) {
+            sums[i] = sum;
+            dsts[i] = &std::get<1>(args[m])[local];
+          }
         }
         SYNCTHREADS();
-        auto& arg = args[member];
-        norm_process_one<T, NDIM>(std::get<0>(arg), std::get<1>(arg), local_pos);
+        if (thread_id() < norm_batched_chunk && base + thread_id() < total) *dsts[thread_id()] = sums[thread_id()];
+        SYNCTHREADS(); // sums/dsts of the next chunk
       }
+#endif // HAVE_DEVICE_ARCH
     }
 
     /// launches norm_kernel_batched on the marshalled batch (see submit_norm_batch_leader)
@@ -124,14 +161,16 @@ namespace mra {
       NormBatchArg<T, NDIM>* args,
       const size_type* member_offsets,
       size_type num_members,
-      size_type total_blocks,
+      size_type total,
       size_type K,
       ttg::device::Stream stream)
 #if defined(MRA_HAVE_KERNEL_DEFINITIONS)
     {
-      Dim3 thread_dims = max_thread_dims(2*K);
-      CALL_KERNEL((norm_kernel_batched<T, NDIM>), total_blocks, thread_dims, 0, stream,
-                  (args, member_offsets, num_members, total_blocks, K));
+      /* 8 warps of 32 lanes (4 of 64), norm_batched_chunk functions per block */
+      constexpr unsigned threads = 256;
+      const size_type blocks = (total + norm_batched_chunk - 1) / norm_batched_chunk;
+      CALL_KERNEL((norm_kernel_batched<T, NDIM>), blocks, threads, 0, stream,
+                  (args, member_offsets, num_members, total, K));
       checkSubmit();
     }
 #else
