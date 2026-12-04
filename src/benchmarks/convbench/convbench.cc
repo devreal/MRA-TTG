@@ -285,7 +285,7 @@ namespace {
       if (enable_batching) {
         auto batch = co_await ttg::device::coop<int>(in_view, f_view, out_view, resnorms_view,
                                                      transr, transs, opnorms_view, tol, at, out.coeffs(),
-                                                     n_nonzero, resnorms);
+                                                     n_nonzero, resnorms, std::vector<T>{} /* no screen */);
         if (cfg.launch_log && batch.is_leader()) {
           std::lock_guard<std::mutex> lock(launch_mutex);
           size_type total = 0;

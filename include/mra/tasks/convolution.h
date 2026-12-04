@@ -1,6 +1,7 @@
 #ifndef MRA_TASKS_CONVOLUTION_H
 #define MRA_TASKS_CONVOLUTION_H
 
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -272,6 +273,23 @@ namespace mra {
 
 
   /**
+   * A destination screen of make_convolution (cf. madness::apply_screen_t, madness/mra/applyscreen.h):
+   * for the destination box `key` and its N functions, the first of which is function `offset` of
+   * the set, writes into `factors` a bound on the size of what each function's result will be
+   * multiplied with in the box, capped at one, and returns true; or returns false to apply the
+   * box unscreened. A block of function i is then computed only to the accuracy
+   * tol/fac/factors[i] and accumulated only if its norm times factors[i] is significant
+   * (madness::FunctionImpl::do_apply's test), and skipped where cnorm*opnorm*factors[i] is not
+   * significant. Called on the host, concurrently, by the tasks that apply contributions to the
+   * box (shell 0, the accumulation chain, the chunks), on the process of the box.
+   *
+   * Applied by the unbatched kernel only in host builds: a device build applies it with batching
+   * (mra::set_batch_size > 1, the default there) and unscreened without.
+   */
+  template <typename T, Dimension NDIM>
+  using ConvolutionScreen = std::function<bool(const mra::Key<NDIM>& key, size_type offset, size_type N, T* factors)>;
+
+  /**
    * Convolution entails several steps. For each node:
    *
    * 1) Apply the shell0 contribution.
@@ -299,9 +317,29 @@ namespace mra {
                         const T cell_min_width,
                         const std::string& name = "convolution",
                         ProcMap procmap = {},
-                        DeviceMap devicemap = {}) {
+                        DeviceMap devicemap = {},
+                        ConvolutionScreen<T, NDIM> screen = {}) {
 
     static_assert(NDIM == 3); // TODO: worth fixing?
+
+    /* the destination screen factors of the N functions at `key` (see ConvolutionScreen); empty
+     * for no screen. A copy of the screen is held by every task that calls it. */
+    auto screen_factors = [screen](const auto& fns, const mra::Key<NDIM>& key, size_type N) {
+      std::vector<T> factors;
+      if (!screen || N == 0) return factors;
+      factors.resize(N);
+      if (!screen(key, fns->global_offset(key), N, factors.data())) factors.clear();
+      return factors;
+    };
+    /* the factors as the unbatched kernel reads them: host memory is device memory only in host builds */
+    auto unbatched_screen = [](const std::vector<T>& factors) -> const T* {
+#ifdef MRA_ENABLE_HOST
+      return factors.empty() ? nullptr : factors.data();
+#else
+      (void)factors;
+      return nullptr;
+#endif
+    };
 
     // Batching is controlled process-wide via mra::set_batch_size(), not per
     // call here -- see mra/misc/batch_size.h. Read once, at graph-construction
@@ -945,7 +983,8 @@ namespace mra {
      * The result is sent to the task that applies the contributions that have been identified and communicated up and down the tree.
      */
     auto shell0_tt = ttg::make_tt<Space>(
-      [&, K, fac, thresh, truncate_mode, cell_min_width, name, enable_conv_batching, conv_pool, total_functions](
+      [&, K, fac, thresh, truncate_mode, cell_min_width, name, enable_conv_batching, conv_pool, total_functions,
+       screen_factors, unbatched_screen](
           const mra::Key<NDIM>& key,
           const mra::FunctionsCompressedNode<T, NDIM>& in_node) -> TASKTYPE {
 
@@ -1041,6 +1080,7 @@ namespace mra {
         const bool slot_results = false;
 #endif
         T tol = truncate_tol(key, thresh, cell_min_width, truncate_mode);
+        const std::vector<T> screen_f = screen_factors(fns, key, N); // shell 0's destination is the node itself
         std::array<bool, 2> at = {true, key.level()>0}; // apply terms analogue in MADNESS
         // if (key.level() == 0) at[1] = false; // do not apply S at level 0
 
@@ -1118,7 +1158,7 @@ namespace mra {
           // submit_convolution_batch_leader).
           auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(empty_node_view, in_node_view, out_view, resnorms_view,
                                                                   transr, transs, opnorms_view, tol, at, out.coeffs(),
-                                                                  n_nonzero, resnorms);
+                                                                  n_nonzero, resnorms, screen_f);
           // followers: the leader's batched launch already wrote our slice of out/resnorms.
           detail::submit_convolution_batch_leader<T, NDIM>(batch, *conv_pool, K, fac, total_functions);
         } else
@@ -1135,7 +1175,8 @@ namespace mra {
           // paths, so both get it with no separate prune kernel either way.
           submit_convolution_kernel<T, NDIM>(key, key-key, K, N, n_nonzero, fac, tol, /*in_node_view*/ empty_node_view,
                                               in_node_view, out_view, resnorms_view, transr, transs, opnorms_view,
-                                              at, tmp.current_device_ptr(), ttg::device::current_stream());
+                                              at, tmp.current_device_ptr(), ttg::device::current_stream(),
+                                              unbatched_screen(screen_f));
         }
 
 #ifndef MRA_ENABLE_HOST
@@ -1352,7 +1393,8 @@ namespace mra {
      * NOTE: because we use coroutines we cannot outline most of the code and instead have to copy past it here.
      */
     auto accumulate_tt = ttg::make_tt<Space>(
-      [&, K, fac, thresh, truncate_mode, cell_min_width, name, enable_conv_batching, conv_pool, total_functions](
+      [&, K, fac, thresh, truncate_mode, cell_min_width, name, enable_conv_batching, conv_pool, total_functions,
+       screen_factors, unbatched_screen](
           const detail::KeyPair<NDIM>& keypair,
           const mra::FunctionsCompressedNode<T, NDIM>& in_node_const,
           mra::FunctionsCompressedNode<T, NDIM>&& in_node_owned,
@@ -1467,6 +1509,7 @@ namespace mra {
 
       DenseTensor<T, 1> resnorms;
       const double tol = truncate_tol(key, thresh, cell_min_width, truncate_mode);
+      const std::vector<T> screen_f = screen_factors(fns, key, N);
       std::array<bool, 2> at = {true, source.level()>0}; // apply terms analogue in MADNESS
 
       // See shell0_tt's identical comment above: batched launches get their
@@ -1557,7 +1600,7 @@ namespace mra {
         // submit_convolution_batch_leader).
         auto batch = co_await ttg::device::coop<detail::KeyPair<NDIM>>(in_node_view, contribution_view, out_view, resnorms_view,
                                                                        transr, transs, opnorms_view, tol, at, out.coeffs(),
-                                                                       n_nonzero, resnorms);
+                                                                       n_nonzero, resnorms, screen_f);
         // followers: the leader's batched launch already wrote our slice of out/resnorms.
         detail::submit_convolution_batch_leader<T, NDIM>(batch, *conv_pool, K, fac, total_functions);
       } else
@@ -1577,7 +1620,8 @@ namespace mra {
         submit_convolution_kernel<T, NDIM>(key, displacement, K, N, n_nonzero, fac, tol, in_node_view,
                                             contribution_view, out_view, resnorms_view, transr, transs,
                                             opnorms_view, at,
-                                            tmp.current_device_ptr(), ttg::device::current_stream());
+                                            tmp.current_device_ptr(), ttg::device::current_stream(),
+                                            unbatched_screen(screen_f));
       }
 
 #ifndef MRA_ENABLE_HOST
@@ -1690,7 +1734,8 @@ namespace mra {
     };
     auto apply_tt = ttg::make_tt<Space>(
 #ifndef MRA_ENABLE_HOST
-      [&, K, fac, thresh, truncate_mode, cell_min_width, enable_conv_batching, chunk_conv_pool, chunk_sum_pool](
+      [&, K, fac, thresh, truncate_mode, cell_min_width, enable_conv_batching, chunk_conv_pool, chunk_sum_pool,
+       screen_factors](
 #else
       [&, K](
 #endif // MRA_ENABLE_HOST
@@ -1812,6 +1857,7 @@ namespace mra {
         work.N = N;
         work.tol = truncate_tol(key, thresh, cell_min_width, truncate_mode);
         work.at = {true, level > 0};
+        work.screen = screen_factors(fns, key, N);
         auto empty_node = mra::FunctionsCompressedNode<T, NDIM>();
         detail::rebind_view(work.empty_view, empty_node.coeffs().current_view());
         DenseTensor<T, 1> no_norms;

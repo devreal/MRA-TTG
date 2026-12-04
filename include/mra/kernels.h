@@ -15,6 +15,7 @@
 #include "mra/kernels/norm.h"
 #include "mra/kernels/derivative.h"
 #include "mra/kernels/simple_norm.h"
+#include "mra/kernels/sup_bound.h"
 #include "mra/kernels/convolution.h"
 #include "mra/kernels/truncate.h"
 #include "mra/kernels/inner_product.h"

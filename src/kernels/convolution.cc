@@ -23,7 +23,8 @@ namespace mra {
     const DenseTensorView<double, 4>& opnorms,
     const std::array<bool, 2>& at,
     double* tmp,
-    ttg::device::Stream stream);
+    ttg::device::Stream stream,
+    const double* screen);
 
 #ifndef MRA_ENABLE_HOST
   template
@@ -75,7 +76,8 @@ namespace mra {
     DenseTensorView<double, 4> const&,
     std::array<bool, 2> const&,
     double*,
-    ttg::device::Stream);
+    ttg::device::Stream,
+    const double*);
   // submit_convolution_kernel_batched<double, 3> is instantiated above
 #endif // MRA_ENABLE_EXPLICIT_INSTANTIATION
 

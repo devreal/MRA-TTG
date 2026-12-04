@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numbers>
 #include <iostream>
 #include <tuple>
@@ -319,18 +320,21 @@ namespace mra{
     /**
      * Combines a (fully summed) convolution result with the pre-existing `in` node and
      * applies the aggressive-screening threshold, writing the final per-function norm to
-     * `resnorm_out` (if non-null).
+     * `resnorm_out` (if non-null). `dn` is the function's destination screen factor (see
+     * ConvolutionScreen in mra/tasks/convolution.h; 1 without a screen): the result is kept
+     * if it is significant once multiplied by it.
      */
     template <typename T, Dimension NDIM, concepts::TensorView<NDIM> ViewIn, concepts::TensorView<NDIM> ViewResult>
     DEVSCOPE void convolution_finalize(
       const T fac,
       const T tol,
+      const T dn,
       const ViewIn& in,
       ViewResult& result,
       T* resnorm_out)
     {
       T resnorm = normf(result);
-      bool above_threshold = (resnorm > (0.3 * tol / fac));
+      bool above_threshold = (resnorm * dn > (0.3 * tol / fac));
 
       // Accumulate input if not empty
       if (!in.empty()) {
@@ -384,7 +388,8 @@ namespace mra{
       ViewResult& result,  // size K, stores the sum
       ViewWork1& work1,
       ViewWork2& work2,
-      T* resnorm_out)
+      T* resnorm_out,
+      const T dn = T(1))
     {
       SYNCTHREADS();
       const T cnorm = mra::normf(f);
@@ -393,15 +398,18 @@ namespace mra{
 
       //std::cout << "MRA-APPLY key " << key << " disp " << displacement << " cnorm " << cnorm
       //          << " opnorm " << opnorm << " tol " << tol << std::endl;
-      if ((cnorm * opnorm) > (tol / fac)) {
-        apply_conv<T, NDIM>(opid, K, (tol / fac / cnorm), transr, transs,
+      /* The destination screen (dn, see ConvolutionScreen in mra/tasks/convolution.h): the
+       * result is multiplied with a function bounded by dn in the destination box, so the block
+       * is needed only to the accuracy tol/fac/dn -- madness::FunctionImpl::do_apply's test. */
+      if ((cnorm * opnorm * dn) > (tol / fac)) {
+        apply_conv<T, NDIM>(opid, K, (tol / fac / (cnorm * dn)), transr, transs,
                    opnorms, at, f, f0, resultc,
                    result, work1, work2);
       } else {
         result = 0.0;
       }
 
-      convolution_finalize<T, NDIM>(fac, tol, in, result, resnorm_out);
+      convolution_finalize<T, NDIM>(fac, tol, dn, in, result, resnorm_out);
 
       //std::cout << "MRA_OP_APPLY " << key << " disp " << displacement << " result " << resnorm << std::endl;
 
@@ -502,7 +510,8 @@ namespace mra{
       size_type N,
       size_type tmp_pos,
       size_type tmp_slot,
-      bool atomic_out = false)
+      bool atomic_out = false,
+      const T* screen = nullptr) // the destination screen factor of each function (null: none)
     {
       auto TWOK = Int<2>{}*K;
       using dims_k_type = decltype(make_dims<NDIM>(K));
@@ -559,13 +568,14 @@ namespace mra{
       // otherwise read back zeros (or worse, the half-written new value)
       // instead of the original running sum.
       int opid = opnorms_view.dim(0) > 1 ? static_cast<int>(i) : 0; // TODO: this is a bit hacky, can we do better?
+      const T dn = (screen != nullptr) ? screen[i] : T(1);
 
       if (atomic_out) {
         /* `in` is empty (result occupies staged_in's scratch): add the screened result to
          * the shared one, which the caller zeroed */
         convolution_kernel_impl<T, NDIM>(key, opid, displacement, K, fac, tol,
                                          transr, transs, opnorms_view, at, in, f, f0,
-                                         resultc, result, work1, work2, &atomic_norm);
+                                         resultc, result, work1, work2, &atomic_norm, dn);
         SYNCTHREADS();
         if (atomic_norm != T(0)) {
           const T* src = result.data();
@@ -581,7 +591,7 @@ namespace mra{
       convolution_kernel_impl<T, NDIM>(key, opid, displacement, K, fac, tol,
                                        transr, transs, opnorms_view, at, staged_in, f, f0,
                                        resultc, result, work1, work2,
-                                       resnorms.empty() ? nullptr : &resnorms[i]);
+                                       resnorms.empty() ? nullptr : &resnorms[i], dn);
       return i;
     }
 
@@ -656,11 +666,13 @@ namespace mra{
       const ViewTranss transs,
       const ViewOpnorms opnorms_view,
       const std::array<bool, 2> at,
-      T* tmp)
+      T* tmp,
+      const T* screen)
     {
       for (size_type pos = blockIdx.x; pos < n_nonzero; pos += gridDim.x) {
         size_type i = convolution_process_one<T, NDIM>(key, displacement, K, fac, tol, transr, transs, opnorms_view, at,
-                                                        in_view, f_view, result_view, resnorms, tmp, N, pos, pos);
+                                                        in_view, f_view, result_view, resnorms, tmp, N, pos, pos,
+                                                        false, screen);
         // result_view's bitfield was populated optimistically (from the
         // structural union of the inputs' sparsity, via SparsityManager)
         // before this position's real value was known -- demote it now that
@@ -717,7 +729,8 @@ namespace mra{
     const ViewOpnorms& opnorms,
     const std::array<bool, 2>& at,
     T* tmp,
-    ttg::device::Stream stream)
+    ttg::device::Stream stream,
+    const T* screen = nullptr) // per function, its destination screen factor (null: none); device memory
 #if defined(MRA_HAVE_KERNEL_DEFINITIONS)
   {
 #if defined(MRA_CHECK_NORMS)
@@ -745,7 +758,7 @@ namespace mra{
     detail::with_ct_K(K, [&](auto ctK) {
       CALL_KERNEL((detail::convolution_kernel<T, NDIM>), grid, thread_dims, smem_size, stream,
                   (key, displacement, ctK, N, n_nonzero, fac, tol, in_view, f_view, result_view,
-                  resnorms, transr, transs, opnorms, at, tmp));
+                  resnorms, transr, transs, opnorms, at, tmp, screen));
     });
     checkSubmit();
   }
@@ -799,7 +812,10 @@ namespace mra{
       std::array<DenseTensorView<const T, 3>, NDIM>, // transs
       DenseTensorView<T, 4>,                   // opnorms
       T,                                       // tol: this member's own truncate_tol(...)
-      std::array<bool, 2>                      // at: this member's own apply-terms flags
+      std::array<bool, 2>,                     // at: this member's own apply-terms flags
+      size_type                                // screen: byte offset of this member's destination screen
+                                               // factors (N values of T) in the slot's staged bytes, or
+                                               // conv_no_screen
       // No sparsity_offset field anymore: sparsity scatter and resnorms
       // zero-init are both done as part of the H2D transfer itself now (see
       // submit_convolution_batch_leader/submit_grouped_copy's comments), not
@@ -819,7 +835,32 @@ namespace mra{
       static constexpr std::size_t opnorms         = 7;
       static constexpr std::size_t tol             = 8;
       static constexpr std::size_t at              = 9;
+      static constexpr std::size_t screen          = 10;
     };
+
+    /** ConvolutionBatchArg's screen offset of a member without a destination screen */
+    inline constexpr size_type conv_no_screen = ~size_type(0);
+
+    /**
+     * Stages the destination screen factors of a member (n values, see ConvolutionScreen in
+     * mra/tasks/convolution.h) at `offset` in a slot's staged bytes, which must hold them;
+     * returns the member's screen offset (conv_no_screen for an empty `factors`) and advances
+     * `offset` past them.
+     */
+    template <typename T, typename StagedBytes>
+    inline size_type stage_conv_screen(StagedBytes& staged, size_type& offset, const std::vector<T>& factors) {
+      if (factors.empty()) return conv_no_screen;
+      const size_type at = offset;
+      std::memcpy(&staged[at], factors.data(), factors.size() * sizeof(T));
+      offset = at + (factors.size() * sizeof(T) + 15) / 16 * 16;
+      return at;
+    }
+
+    /** the staged bytes stage_conv_screen needs for `factors`, at an offset aligned to 16 */
+    template <typename T>
+    inline size_type conv_screen_bytes(const std::vector<T>& factors) {
+      return (factors.size() * sizeof(T) + 15) / 16 * 16;
+    }
 
     /**
      * One combined launch covering every non-zero function position across
@@ -849,8 +890,9 @@ namespace mra{
                                                // per-member (see GroupedBatchPool::ensure_scratch)
       KT K,
       const T fac,
-      bool atomic_out)                        // add each member's result to its result_view, see
+      bool atomic_out,                        // add each member's result to its result_view, see
                                                // convolution_process_one; positions are f's non-zeros
+      const unsigned char* staged)            // the slot's staged bytes, where the screens are
     {
       using idx = ConvolutionBatchArgIdx;
       SHARED size_type member;
@@ -872,12 +914,14 @@ namespace mra{
         auto& result_view = std::get<idx::result_view>(arg);
         auto& resnorms_view = std::get<idx::resnorms_view>(arg);
 
+        const size_type screen_at = std::get<idx::screen>(arg);
+        const T* screen = (screen_at == conv_no_screen) ? nullptr : reinterpret_cast<const T*>(staged + screen_at);
         size_type i = convolution_process_one<T, NDIM>(Key<NDIM>{}, Key<NDIM>{}, K, fac, std::get<idx::tol>(arg),
                                          std::get<idx::transr>(arg), std::get<idx::transs>(arg),
                                          std::get<idx::opnorms>(arg), std::get<idx::at>(arg),
                                          std::get<idx::in_view>(arg), std::get<idx::f_view>(arg),
                                          result_view, resnorms_view,
-                                         shared_tmp, member_N, local_pos, blockIdx.x, atomic_out);
+                                         shared_tmp, member_N, local_pos, blockIdx.x, atomic_out, screen);
         // See convolution_kernel's comment: demote this member's result_view
         // state for i now that resnorms_view[i] is known -- same inline
         // check as the unbatched path, replacing the old, separately
@@ -1008,7 +1052,8 @@ namespace mra{
       // an empty grid (no nonzero function in the batch) is an invalid launch
       if (grid_x > 0) {
         CALL_KERNEL((detail::convolution_kernel_batched<T, NDIM>), grid_x, thread_dims, smem_size, stream,
-                    (slot.dev_args, slot.dev_offsets, num_members, total_nonzero, shared_tmp, ctK, fac, atomic_out));
+                    (slot.dev_args, slot.dev_offsets, num_members, total_nonzero, shared_tmp, ctK, fac, atomic_out,
+                     slot.dev_src));
       }
     });
     checkSubmit();
@@ -1114,7 +1159,14 @@ namespace mra{
       for (std::size_t m = 0; m < nb; ++m) {
         total_sparsity_bytes += static_cast<size_type>(batch[m].template get<2>().dim(0));
       }
-      slot.sparsity.resize(total_sparsity_bytes);
+      /* the members' destination screens follow the sparsity bytes: sized here, at once, since
+       * the staged bytes may move when they grow, and the extra copies below point into them */
+      size_type screen_offset = (total_sparsity_bytes + 15) / 16 * 16;
+      size_type total_staged_bytes = screen_offset;
+      for (std::size_t m = 0; m < nb; ++m) {
+        total_staged_bytes += conv_screen_bytes(batch[m].template get<12>());
+      }
+      slot.sparsity.resize(total_staged_bytes);
 
       /* With results_via_slot(), a member may pass its resnorms tensor's host memory as its
        * resnorms view (see make_convolution): the kernel then writes the norms into the slot
@@ -1154,6 +1206,7 @@ namespace mra{
         const size_type m_n_nonzero = batch[m].template get<10>();
         auto& m_resnorms_tensor = batch[m].template get<11>(); // real resnorms tensor: this member's zero-fill destination
         const size_type n = static_cast<size_type>(m_result.dim(0)); // structural N
+        const size_type m_screen = stage_conv_screen(slot.sparsity, screen_offset, batch[m].template get<12>());
 
         sparsity_to_bytes(m_out.sparsity(), reinterpret_cast<SparsityState*>(&slot.sparsity[sparsity_offset]), n);
         slot.extra_dsts.push_back(const_cast<T*>(m_out.buffer().device_ptr_on(device)));
@@ -1165,7 +1218,7 @@ namespace mra{
           /* zero-filled: the kernel only visits out's non-zero functions */
           DenseTensorView<T, 1> resnorms_slot(pool.template add_result<T>(slot, m_resnorms.data(), n, true), n);
           slot.args.emplace_back(m_in, m_f, m_result, resnorms_slot, n,
-                                 m_transr, m_transs, m_opnorms, m_tol, m_at);
+                                 m_transr, m_transs, m_opnorms, m_tol, m_at, m_screen);
         } else {
           if (!m_resnorms.empty()) {
             slot.extra_dsts.push_back(const_cast<T*>(m_resnorms_tensor.buffer().device_ptr_on(device)));
@@ -1173,7 +1226,7 @@ namespace mra{
             slot.extra_sizes.push_back(n * sizeof(T));
           }
           slot.args.emplace_back(m_in, m_f, m_result, m_resnorms, n,
-                                 m_transr, m_transs, m_opnorms, m_tol, m_at);
+                                 m_transr, m_transs, m_opnorms, m_tol, m_at, m_screen);
         }
 
         slot.offsets[m + 1] = slot.offsets[m] + m_n_nonzero;
@@ -1341,7 +1394,26 @@ namespace mra{
       DenseTensorView<T, 1> resnorms_view;                  // set iff has_norms (a default view is uninitialized)
       T* resnorms_dev = nullptr;
       T* resnorms_host = nullptr;                           // with results_via_slot(): where the norms go instead
+      std::vector<T> screen;                                // the destination screen factor of each function
+                                                            // (ConvolutionScreen); empty: none
     };
+
+    /**
+     * Stages the destination screens of works [w0, w1) in a convolution slot's staged bytes
+     * (cleared first) and returns each work's screen offset (conv_no_screen for none).
+     */
+    template <typename T, Dimension NDIM, typename Slot>
+    inline std::vector<size_type> stage_conv_chunk_screens(Slot& cslot, ConvChunkWork<T, NDIM>* const* works,
+                                                           std::size_t w0, std::size_t w1) {
+      size_type bytes = 0;
+      for (std::size_t w = w0; w < w1; ++w) bytes += conv_screen_bytes(works[w]->screen);
+      cslot.sparsity.clear();
+      cslot.sparsity.resize(bytes);
+      std::vector<size_type> at(w1 - w0);
+      size_type offset = 0;
+      for (std::size_t w = w0; w < w1; ++w) at[w - w0] = stage_conv_screen(cslot.sparsity, offset, works[w]->screen);
+      return at;
+    }
 
     /**
      * What a sum task (make_convolution's Sum) hands its batch leader: srcs are added into
@@ -1411,7 +1483,7 @@ namespace mra{
       cslot.args.clear();
       cslot.offsets.clear();
       cslot.offsets.push_back(0);
-      cslot.sparsity.clear();
+      const std::vector<size_type> screen_at = stage_conv_chunk_screens<T, NDIM>(cslot, works, 0, num_works);
       cslot.extra_dsts.clear();
       cslot.extra_srcs.clear();
       cslot.extra_sizes.clear();
@@ -1430,7 +1502,7 @@ namespace mra{
         }
         for (auto& c : work.contribs) {
           cslot.args.emplace_back(work.empty_view, c.f, work.out_view, work.no_norms, work.N,
-                                  c.transr, c.transs, c.opnorms, work.tol, work.at);
+                                  c.transr, c.transs, c.opnorms, work.tol, work.at, screen_at[w]);
           cslot.offsets.push_back(cslot.offsets.back() + c.n_nonzero);
         }
       }
@@ -1546,7 +1618,7 @@ namespace mra{
         cslot.args.clear();
         cslot.offsets.clear();
         cslot.offsets.push_back(0);
-        cslot.sparsity.clear();
+        const std::vector<size_type> screen_at = stage_conv_chunk_screens<T, NDIM>(cslot, works, w0, w1);
         cslot.extra_dsts.clear();
         cslot.extra_srcs.clear();
         cslot.extra_sizes.clear();
@@ -1582,7 +1654,7 @@ namespace mra{
             cslot.extra_srcs.push_back(c.sparsity.data());
             cslot.extra_sizes.push_back(work.N);
             cslot.args.emplace_back(work.empty_view, c.f, slot_view, work.no_norms, work.N,
-                                    c.transr, c.transs, c.opnorms, work.tol, work.at);
+                                    c.transr, c.transs, c.opnorms, work.tol, work.at, screen_at[w - w0]);
             cslot.offsets.push_back(cslot.offsets.back() + c.n_nonzero);
             rebind_view(sarg.srcs[j], slot_view);
           }
@@ -1696,7 +1768,8 @@ namespace mra{
     const DenseTensorView<double, 4>& opnorms,
     const std::array<bool, 2>& at,
     double* tmp,
-    ttg::device::Stream stream);
+    ttg::device::Stream stream,
+    const double* screen);
 
 #ifndef MRA_ENABLE_HOST
   extern template
