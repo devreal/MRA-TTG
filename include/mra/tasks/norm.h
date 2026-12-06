@@ -3,6 +3,8 @@
 
 #include <cassert>
 #include <cmath>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <ttg.h>
@@ -31,6 +33,9 @@ namespace mra{
      * The compute task of make_norm and make_norm_tree: the squared norms of the functions
      * at each node of `input`, sent to the reduction at the same key on `norm_e`, with an
      * empty vector for every child that does not exist (all functions have a leaf there).
+     * With send_present, also sends on `present_e`, to every child that exists, which functions
+     * continue there, for all children (std::vector<char> of num_children x N, child-major; a
+     * child reads its row, see norm_tree_present), and the same, all set, to the root itself.
      */
     template <typename T, Dimension NDIM, typename FunctionSetT, typename BatchPool>
     auto make_norm_compute(const std::shared_ptr<FunctionSetT>& fns,
@@ -39,7 +44,9 @@ namespace mra{
                            ttg::Edge<mra::Key<NDIM>, std::vector<T>> norm_e,
                            const std::string& name,
                            bool enable_batching,
-                           BatchPool batch_pool) {
+                           BatchPool batch_pool,
+                           ttg::Edge<mra::Key<NDIM>, std::vector<char>> present_e,
+                           bool send_present) {
       using norm_tensor_type = mra::DenseTensor<T, 1>;
       using norm_vector_type = std::vector<T>;
       /**
@@ -47,7 +54,7 @@ namespace mra{
        * reduction at the same key. For every child that does not exist (all functions
        * have a leaf there), an empty vector is sent in its place.
        */
-      auto compute_fn = [fns, K, name, enable_batching, batch_pool](
+      auto compute_fn = [fns, K, name, enable_batching, batch_pool, send_present](
                           const mra::Key<NDIM>& key,
                           const mra::FunctionsCompressedNode<T, NDIM>& in) -> TASKTYPE {
         const size_type N = fns->num_functions(key);
@@ -106,21 +113,47 @@ namespace mra{
         }
 
         std::vector<mra::Key<NDIM>> missing; // keys at which to stand in for a missing child
+        std::vector<mra::Key<NDIM>> existing; // the children that exist
         for (auto child : children(key)) {
           if (in.is_all_child_leaf(child)) missing.push_back(key);
+          else existing.push_back(child);
+        }
+        constexpr size_type num_children = mra::Key<NDIM>::num_children();
+        std::vector<char> present;
+        if (send_present && !existing.empty()) {
+          present.resize(num_children*N);
+          for (size_type c = 0; c < num_children; ++c) {
+            for (size_type j = 0; j < N; ++j) present[c*N + j] = !in.is_child_leaf(int(j), int(c));
+          }
         }
 #ifndef MRA_ENABLE_HOST
         auto sends = ttg::device::forward(ttg::device::send<0>(key, std::move(norms)));
         if (!missing.empty()) sends.push_back(ttg::device::broadcast<0>(std::move(missing), norm_vector_type{}));
+        if (send_present && !existing.empty()) {
+          sends.push_back(ttg::device::broadcast<1>(std::move(existing), std::move(present)));
+        }
+        if (send_present && key.level() == 0) {
+          sends.push_back(ttg::device::send<1>(key, std::vector<char>(num_children*N, 1)));
+        }
         co_await std::move(sends);
 #else  // MRA_ENABLE_HOST
         ttg::send<0>(key, std::move(norms));
         for (auto& k : missing) ttg::send<0>(k, norm_vector_type{});
+        if (send_present) {
+          for (auto& k : existing) ttg::send<1>(k, present);
+          if (key.level() == 0) ttg::send<1>(key, std::vector<char>(num_children*N, 1));
+        }
 #endif // MRA_ENABLE_HOST
       };
 
-      return ttg::make_tt<Space>(std::move(compute_fn), ttg::edges(input), ttg::edges(norm_e),
-                                 name + "-compute", {"input"}, {"norms"});
+      return ttg::make_tt<Space>(std::move(compute_fn), ttg::edges(input), ttg::edges(norm_e, present_e),
+                                 name + "-compute", {"input"}, {"norms", "present"});
+    }
+
+    /** a task consuming an edge nothing is sent on: TTG requires every output terminal connected */
+    template <typename KeyT, typename ValueT>
+    std::unique_ptr<ttg::TTBase> make_unused_sink(ttg::Edge<KeyT, ValueT> e, const std::string& name) {
+      return ttg::make_tt([](const KeyT&, const ValueT&) {}, ttg::edges(e), ttg::edges(), name, {"unused"}, {});
     }
 
     /** sums the squared norms arriving at a reduction (empty: zero) */
@@ -174,8 +207,9 @@ namespace mra{
     std::nullptr_t batch_pool = nullptr; // never used, only captured
 #endif // MRA_ENABLE_HOST
 
+    ttg::Edge<mra::Key<NDIM>, std::vector<char>> present_e(std::string(name) + "-present");
     auto compute_tt = detail::make_norm_compute<T, NDIM>(fns, K, input, norm_e, std::string(name), enable_batching,
-                                                         batch_pool);
+                                                         batch_pool, present_e, false);
 
     /**
      * Receives the sum of the squared norms of the node and its children (see the
@@ -218,9 +252,10 @@ namespace mra{
 
     auto ins = std::make_tuple(compute_tt->template in<0>());
     auto outs = std::make_tuple(reduce_tt->template out<1>());
-    std::vector<std::unique_ptr<ttg::TTBase>> ops(2);
+    std::vector<std::unique_ptr<ttg::TTBase>> ops(3);
     ops[0] = std::move(compute_tt);
     ops[1] = std::move(reduce_tt);
+    ops[2] = detail::make_unused_sink(present_e, std::string(name) + "-present-unused");
 
     return make_ttg(std::move(ops), ins, outs, name);
   }
@@ -232,6 +267,11 @@ namespace mra{
    * The values are sent to `tree` at every key of the input, as a std::vector<T> per key
    * (empty: zero for all functions), as the reduction toward the root reaches the key: the
    * key's whole subtree has been read by then. The nodes of `input` are only read.
+   *
+   * With `present`, which functions have a node at each key (for make_norm_tree_select) is sent
+   * there, see detail::make_norm_compute; with `norms`, the norms of the functions (the square
+   * roots of the sums at the root) are sent at the root once the whole tree is summed, as
+   * make_norm sends them.
    */
   template <typename T, Dimension NDIM, typename FunctionSetT,
             typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
@@ -241,7 +281,9 @@ namespace mra{
                       ttg::Edge<mra::Key<NDIM>, std::vector<T>> tree,
                       const std::string& name = "norm_tree",
                       ProcMap procmap = {},
-                      DeviceMap devicemap = {}) {
+                      DeviceMap devicemap = {},
+                      std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<char>>> present = {},
+                      std::optional<ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>> norms = {}) {
     using norm_vector_type = std::vector<T>;
     static constexpr const int num_children = mra::Key<NDIM>::num_children();
     ttg::Edge<mra::Key<NDIM>, norm_vector_type> norm_e(name + "-norms");
@@ -257,18 +299,31 @@ namespace mra{
     std::nullptr_t batch_pool = nullptr; // never used, only captured
 #endif // MRA_ENABLE_HOST
 
-    auto compute_tt = detail::make_norm_compute<T, NDIM>(fns, K, input, norm_e, name, enable_batching, batch_pool);
+    /* outputs not asked for go to sinks (nothing is sent on them) */
+    const bool send_present = present.has_value(), send_norms = norms.has_value();
+    if (!present) present.emplace(name + "-present");
+    if (!norms) norms.emplace(name + "-result");
+    auto compute_tt = detail::make_norm_compute<T, NDIM>(fns, K, input, norm_e, name, enable_batching, batch_pool,
+                                                         *present, send_present);
 
-    /* the sum over the subtree of the key: out at the key, and up to the parent */
-    auto reduce_fn = [](const mra::Key<NDIM>& key, norm_vector_type&& normsq) {
+    /* the sum over the subtree of the key: out at the key, and up to the parent (at the root,
+     * also the norms if asked for) */
+    auto reduce_fn = [fns, send_norms](const mra::Key<NDIM>& key, norm_vector_type&& normsq) {
       if (key.level() > 0) {
         ttg::send<0>(key.parent(), normsq);
+      } else if (send_norms) {
+        const size_type N = fns->num_functions(key);
+        auto result = mra::DenseTensor<T, 1>(N);
+        T* ptr = result.buffer().host_ptr();
+        for (size_type j = 0; j < N; ++j) ptr[j] = normsq.empty() ? T(0) : std::sqrt(normsq[j]);
+        ttg::send<2>(key, std::move(result));
       }
       ttg::send<1>(key, std::move(normsq));
     };
 
-    auto reduce_tt = ttg::make_tt(std::move(reduce_fn), ttg::edges(norm_e), ttg::edges(norm_e, tree),
-                                  name + "-reduce", {"norms"}, {"parent", "tree"});
+    auto reduce_tt = ttg::make_tt(std::move(reduce_fn), ttg::edges(norm_e),
+                                  ttg::edges(norm_e, tree, *norms),
+                                  name + "-reduce", {"norms"}, {"parent", "tree", "result"});
     reduce_tt->template set_input_reducer<0>([](norm_vector_type& a, const norm_vector_type& b) {
       detail::add_normsq(a, b);
     }, 1 + num_children);
@@ -289,7 +344,55 @@ namespace mra{
     std::vector<std::unique_ptr<ttg::TTBase>> ops(2);
     ops[0] = std::move(compute_tt);
     ops[1] = std::move(reduce_tt);
+    if (!send_present) ops.push_back(detail::make_unused_sink(*present, name + "-present-unused"));
+    if (!send_norms) ops.push_back(detail::make_unused_sink(*norms, name + "-result-unused"));
     return ops;
+  }
+
+  /** which functions have a node at `key`, from the presence make_norm_tree sent there (N per child) */
+  template <Dimension NDIM>
+  inline const char* norm_tree_present(const mra::Key<NDIM>& key, const std::vector<char>& present) {
+    const std::size_t N = present.size() / mra::Key<NDIM>::num_children();
+    return present.data() + (key.level() == 0 ? 0 : std::size_t(key.childindex())*N);
+  }
+
+  /**
+   * The norm tree (make_norm_tree) of a selection of a set of functions, out_p = in_{cols[p]},
+   * from the norm tree of the set and its presence (make_norm_tree with `present`), without
+   * computing any norm: the sums of function cols[p] at every key where some selected function
+   * has a node. Those are the keys of a transform of the set by a matrix with a single non-zero
+   * per column (column p selecting function cols[p]), so this stands in for the norm tree of
+   * such a transform (see make_multiply_compressed's norm-tree inputs). A host task per key.
+   */
+  template <typename T, Dimension NDIM, typename ProcMap = ttg::Void>
+  auto make_norm_tree_select(std::vector<size_type> cols,
+                             ttg::Edge<mra::Key<NDIM>, std::vector<T>> tree_in,
+                             ttg::Edge<mra::Key<NDIM>, std::vector<char>> present_in,
+                             ttg::Edge<mra::Key<NDIM>, std::vector<T>> tree_out,
+                             const std::string& name = "norm_tree_select",
+                             ProcMap procmap = {}) {
+    using norm_vector_type = std::vector<T>;
+    auto select_fn = [cols = std::move(cols), name](const mra::Key<NDIM>& key, const norm_vector_type& normsq,
+                                                    const std::vector<char>& present) {
+      const size_type N = present.size() / mra::Key<NDIM>::num_children();
+      const char* here = norm_tree_present(key, present);
+      bool any = false;
+      for (size_type c : cols) {
+        if (c >= N) throw std::runtime_error(name + ": a selected function that is not in the set");
+        any = any || here[c];
+      }
+      if (!any) return;   // no selected function, so no node of the selection, here
+      norm_vector_type out;
+      if (!normsq.empty()) {
+        out.resize(cols.size());
+        for (std::size_t p = 0; p < cols.size(); ++p) out[p] = normsq[cols[p]];
+      }
+      ttg::send<0>(key, std::move(out));
+    };
+    auto tt = ttg::make_tt(std::move(select_fn), ttg::edges(tree_in, present_in), ttg::edges(tree_out),
+                           name, {"tree", "present"}, {"tree"});
+    if constexpr (!std::is_same_v<ProcMap, ttg::Void>) tt->set_keymap(procmap);
+    return tt;
   }
 } // namespace mra
 

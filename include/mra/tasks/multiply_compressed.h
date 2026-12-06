@@ -1085,6 +1085,11 @@ namespace mra {
    * ia = j (a and b have the same number of functions) or ia = 0 (a is a single
    * function, cf. madness::mul(world, a, v)). The output is the product in
    * reconstructed form; see the comment at the top of this file.
+   *
+   * With screening, the norm trees of the factors (make_norm_tree) are computed here, unless
+   * given on dnorm_a or dnorm_b: then they must carry the norm tree of that factor at every key
+   * of its tree and nowhere else, as make_norm_tree_select sends it for a selection of a set
+   * whose norm tree is computed once for several multiplies.
    */
   template <typename T, Dimension NDIM, typename FunctionSetA, typename FunctionSetB,
             typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
@@ -1100,7 +1105,9 @@ namespace mra {
     const std::string& name = "multiply_compressed",
     ProcMap procmap = {},
     DeviceMap devicemap = {},
-    const MultiplyScreening<T>& screening = {})
+    const MultiplyScreening<T>& screening = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_a = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_b = {})
   {
     if constexpr (NDIM == 3) {
       /* screening is implemented for single-level tasks only */
@@ -1134,8 +1141,10 @@ namespace mra {
     if (screen) {
       s_scr_e.emplace(name + "-s_screened");
       mask_scr_e.emplace(name + "-screened");
-      dn_a_e.emplace(name + "-dnorm_a");
-      dn_b_e.emplace(name + "-dnorm_b");
+      /* the norm trees of the factors given (e.g., by make_norm_tree_select from one norm tree
+       * shared by several multiplies), or computed here */
+      if (dnorm_a) dn_a_e = *dnorm_a; else dn_a_e.emplace(name + "-dnorm_a");
+      if (dnorm_b) dn_b_e = *dnorm_b; else dn_b_e.emplace(name + "-dnorm_b");
       dn_a_bal.emplace(name + "-dnorm_a_balance");
       dn_b_bal.emplace(name + "-dnorm_b_balance");
     }
@@ -1349,11 +1358,15 @@ namespace mra {
     std::vector<std::unique_ptr<ttg::TTBase>> ops;
     if (screen) {
       /* the subtree norms of the factors */
-      for (auto& op : make_norm_tree<T, NDIM>(fnsA, K, a, *dn_a_e, name + "-dnorm_a", procmap, devicemap)) {
-        ops.push_back(std::move(op));
+      if (!dnorm_a) {
+        for (auto& op : make_norm_tree<T, NDIM>(fnsA, K, a, *dn_a_e, name + "-dnorm_a", procmap, devicemap)) {
+          ops.push_back(std::move(op));
+        }
       }
-      for (auto& op : make_norm_tree<T, NDIM>(fnsB, K, b, *dn_b_e, name + "-dnorm_b", procmap, devicemap)) {
-        ops.push_back(std::move(op));
+      if (!dnorm_b) {
+        for (auto& op : make_norm_tree<T, NDIM>(fnsB, K, b, *dn_b_e, name + "-dnorm_b", procmap, devicemap)) {
+          ops.push_back(std::move(op));
+        }
       }
 
 #ifndef MRA_ENABLE_HOST
