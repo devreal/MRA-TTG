@@ -1,6 +1,7 @@
 #ifndef MRA_TASKS_CONVOLUTION_H
 #define MRA_TASKS_CONVOLUTION_H
 
+#include <array>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -288,6 +289,52 @@ namespace mra {
     }
   } // namespace detail
 
+  namespace detail {
+    /* compacted nodes, bytes before, bytes after; nodes left as they are although all zero */
+    inline std::array<std::atomic<std::uint64_t>, 4> conv_compact_counters{};
+    /* Compaction of result nodes (make_convolution's `compact`): a final result node whose buffer
+     * holds at least MRA_CONV_COMPACT_MIN_ZERO percent (default 50) allocated blocks that came out
+     * zero is sent through ConvCompact, which copies it into a node allocated for its non-zero
+     * functions only. MRA_CONV_COMPACT=0/1 overrides the argument for every convolution. */
+    inline int conv_compact_override() {
+      static const int mode = [] {
+        const char* e = std::getenv("MRA_CONV_COMPACT");
+        if (e == nullptr || e[0] == '\0') return -1;
+        return e[0] == '0' ? 0 : 1;
+      }();
+      return mode;
+    }
+    inline std::size_t conv_compact_min_zero_pct() {
+      static const std::size_t pct = [] {
+        const char* e = std::getenv("MRA_CONV_COMPACT_MIN_ZERO");
+        if (e == nullptr || e[0] == '\0') return std::size_t{50};
+        return std::min<std::size_t>(std::strtoul(e, nullptr, 10), 100);
+      }();
+      return pct;
+    }
+    /* whether a final result node (zero blocks already marked on the host) is worth compacting */
+    template <typename T, Dimension NDIM>
+    inline bool conv_should_compact(const FunctionsCompressedNode<T, NDIM>& node) {
+      if (node.empty()) return false;
+      const std::size_t n_alloc = node.sparsity().count_allocated();
+      std::size_t n_nonzero = 0;
+      for (size_type i = 0; i < node.count(); ++i) n_nonzero += node.is_zero(i) ? 0 : 1;
+      if (n_nonzero == 0) {
+        if (n_alloc > 0) conv_compact_counters[3].fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      return 100 * (n_alloc - n_nonzero) >= conv_compact_min_zero_pct() * n_alloc;
+    }
+  } // namespace detail
+
+  /** Result-node compaction since the last call: {compacted nodes, bytes before, bytes after,
+   *  all-zero allocated nodes left uncompacted}. Resets the counters. */
+  inline std::array<std::uint64_t, 4> conv_compact_stats() {
+    std::array<std::uint64_t, 4> r;
+    for (std::size_t i = 0; i < r.size(); ++i) r[i] = detail::conv_compact_counters[i].exchange(0);
+    return r;
+  }
+
   /** The screener's contribution counts since the last call (candidates, pruned), see
    *  detail::conv_screen_candidates; resets them. Local to the process. */
   inline std::pair<std::uint64_t, std::uint64_t> conv_screen_stats() {
@@ -341,7 +388,8 @@ namespace mra {
                         const std::string& name = "convolution",
                         ProcMap procmap = {},
                         DeviceMap devicemap = {},
-                        ConvolutionScreen<T, NDIM> screen = {}) {
+                        ConvolutionScreen<T, NDIM> screen = {},
+                        bool compact = false) {
 
     static_assert(NDIM == 3); // TODO: worth fixing?
 
@@ -403,6 +451,12 @@ namespace mra {
     if (enable_conv_batching) {
       simple_norm_pool = detail::shared_pool_registry<detail::SimpleNormBatchArg<T, NDIM>>(mra::get_batch_size());
     }
+    // merge kernel (a = b = the padded node) gathers the non-zero blocks when ConvCompact
+    // compacts a result node
+    std::shared_ptr<detail::GroupedBatchPoolRegistry<detail::MergeBatchArg<T, NDIM>>> compact_pool;
+    if (enable_conv_batching) {
+      compact_pool = detail::shared_pool_registry<detail::MergeBatchArg<T, NDIM>>(mra::get_batch_size());
+    }
 #else
     // GroupedBatchPoolRegistry only exists on device builds; this placeholder only
     // exists so the (shared host/device) task lambdas below can
@@ -410,6 +464,7 @@ namespace mra {
     // accessed on host builds.
     std::nullptr_t conv_pool = nullptr;
     std::nullptr_t simple_norm_pool = nullptr;
+    std::nullptr_t compact_pool = nullptr;
 #endif // MRA_ENABLE_HOST
 
     using ChildLeafInfo = typename mra::FunctionsCompressedNode<T, NDIM>::child_info_type;
@@ -477,6 +532,19 @@ namespace mra {
     //ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> shell0_to_shellN;
     ttg::Edge<mra::Key<NDIM>, std::array<bool, Key<NDIM>::num_children()>> down_to_accumulate_leaf_info;
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> accumulate_to_adjust_leaf;
+    /* final result nodes worth compacting go through ConvCompact on their way to AdjustLeafInfo */
+    ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> to_compact;
+#ifndef MRA_ENABLE_HOST
+    const bool do_compact = detail::conv_compact_override() < 0 ? compact : detail::conv_compact_override() == 1;
+#else
+    const bool do_compact = false;
+#endif
+    /* a final result node goes to ConvCompact if it is worth compacting, else to AdjustLeafInfo */
+    /* captured by value: several task lambdas capture by reference ([&, ...]), which would leave
+     * them a dangling reference once make_convolution returns */
+    auto compact_route = [do_compact](const mra::FunctionsCompressedNode<T, NDIM>& node) {
+      return do_compact && detail::conv_should_compact(node);
+    };
     std::array<ttg::Edge<Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>>, Key<NDIM>::num_children()> adjust_leaf_edges;
 
 
@@ -1364,6 +1432,8 @@ namespace mra {
             mra::FunctionsCompressedNode<T, NDIM> out(key, fns->num_functions(key));
             out.set_ns();
             send_out(key, std::move(out), std::integral_constant<std::size_t, 3>{});
+          } else if (compact_route(in_node)) {
+            send_out(key, in_node, std::integral_constant<std::size_t, 15>{});
           } else {
             send_out(key, in_node, std::integral_constant<std::size_t, 3>{});
           }
@@ -1430,7 +1500,7 @@ namespace mra {
          ttg::edges(accumulate_node_recurse, accumulate_node_recurse_owned, accumulate_contribution_recurse, accumulate_to_adjust_leaf,
                     adjust_leaf_edges[0], adjust_leaf_edges[1], adjust_leaf_edges[2], adjust_leaf_edges[3],
                     adjust_leaf_edges[4], adjust_leaf_edges[5], adjust_leaf_edges[6], adjust_leaf_edges[7],
-                    route_chunk_edge, apply_in, sum_in),
+                    route_chunk_edge, apply_in, sum_in, to_compact),
          "AccumulateDispatch");
 
     /**
@@ -1451,7 +1521,7 @@ namespace mra {
      */
     auto accumulate_tt = ttg::make_tt<Space>(
       [&, K, fac, thresh, truncate_mode, cell_min_width, name, enable_conv_batching, conv_pool, total_functions,
-       screen_factors, unbatched_screen](
+       screen_factors, unbatched_screen, compact_route](
           const detail::KeyPair<NDIM>& keypair,
           const mra::FunctionsCompressedNode<T, NDIM>& in_node_const,
           mra::FunctionsCompressedNode<T, NDIM>&& in_node_owned,
@@ -1732,7 +1802,11 @@ namespace mra {
         // if this was the last contribution to apply, send the result to the output
         ttg::trace(name, key, ": last contribution, node empty: ", empty);
         //std::cout << "ACCUMULATE " << key << " last contribution applied, sending result to output" << out << std::endl;
-        send_out(keypair.dest, std::move(out), std::integral_constant<std::size_t, 3>{});
+        if (compact_route(out)) {
+          send_out(keypair.dest, std::move(out), std::integral_constant<std::size_t, 4>{});
+        } else {
+          send_out(keypair.dest, std::move(out), std::integral_constant<std::size_t, 3>{});
+        }
       } else {
         // send the result to the next contribution task or output: the real
         // data goes out on the owned edge (index 1) -- the next accumulate_tt
@@ -1749,7 +1823,8 @@ namespace mra {
       co_await std::move(sends);
 #endif // MRA_ENABLE_HOST
       }, ttg::edges(accumulate_node_recurse, accumulate_node_recurse_owned, screener_to_accumulate, accumulate_contribution_recurse),
-         ttg::edges(accumulate_node_recurse, accumulate_node_recurse_owned, accumulate_contribution_recurse, accumulate_to_adjust_leaf),
+         ttg::edges(accumulate_node_recurse, accumulate_node_recurse_owned, accumulate_contribution_recurse, accumulate_to_adjust_leaf,
+                    to_compact),
          "Accumulate");
 
 #ifndef MRA_ENABLE_HOST
@@ -1792,7 +1867,7 @@ namespace mra {
     auto apply_tt = ttg::make_tt<Space>(
 #ifndef MRA_ENABLE_HOST
       [&, K, fac, thresh, truncate_mode, cell_min_width, enable_conv_batching, chunk_conv_pool, chunk_sum_pool,
-       screen_factors](
+       screen_factors, compact_route](
 #else
       [&, K](
 #endif // MRA_ENABLE_HOST
@@ -2004,7 +2079,11 @@ namespace mra {
             }
           }
           if (empty) out.make_empty(); // drop the memory but keep child info
-          sends.push_back(ttg::device::send<1>(key, std::move(out)));
+          if (compact_route(out)) {
+            sends.push_back(ttg::device::send<2>(key, std::move(out)));
+          } else {
+            sends.push_back(ttg::device::send<1>(key, std::move(out)));
+          }
         } else {
           if (level_work != nullptr) {
             MRA_WAIT_FINAL(level_work->norms1d.buffer());
@@ -2014,7 +2093,7 @@ namespace mra {
         co_await std::move(sends);
 #endif // MRA_ENABLE_HOST
       }, ttg::edges(ttg::make_aggregator(apply_in, apply_target)),
-         ttg::edges(sum_in, accumulate_to_adjust_leaf), "ConvApply");
+         ttg::edges(sum_in, accumulate_to_adjust_leaf, to_compact), "ConvApply");
 
     /**
      * Sum: adds the partial sums of a node with several chunks and its shell-0 result (the
@@ -2023,7 +2102,7 @@ namespace mra {
     auto sum_target = [](const detail::SumKey<NDIM>& sk) -> std::size_t { return sk.nchunks + 1; };
     auto sum_tt = ttg::make_tt<Space>(
 #ifndef MRA_ENABLE_HOST
-      [&, K, enable_conv_batching, chunk_sum_pool](
+      [&, K, enable_conv_batching, chunk_sum_pool, compact_route](
 #else
       [&, K](
 #endif // MRA_ENABLE_HOST
@@ -2116,10 +2195,67 @@ namespace mra {
           }
         }
         if (empty) out.make_empty(); // drop the memory but keep child info
-        co_await ttg::device::send<0>(key, std::move(out));
+        if (compact_route(out)) {
+          co_await ttg::device::send<1>(key, std::move(out));
+        } else {
+          co_await ttg::device::send<0>(key, std::move(out));
+        }
 #endif // MRA_ENABLE_HOST
       }, ttg::edges(ttg::make_aggregator(sum_in, sum_target)),
-         ttg::edges(accumulate_to_adjust_leaf), "ConvSum");
+         ttg::edges(accumulate_to_adjust_leaf, to_compact), "ConvSum");
+
+    /***************************************************************************************
+     * ConvCompact: copies a final result node whose buffer holds many blocks that came out zero
+     * (the accumulating tasks allocate for the union of the functions of all sources; set_zero
+     * keeps the blocks allocated) into a node allocated for its non-zero functions only, as soon
+     * as the node is final rather than when AdjustLeafInfo has its children. Only nodes the
+     * producers route here (compact_route) pay for the task. The merge kernel with a = b = the
+     * padded node gathers the blocks.
+     ***************************************************************************************/
+    auto compact_tt = ttg::make_tt<Space>(
+      [=](const Key<NDIM>& key, const FunctionsCompressedNode<T, NDIM>& in_node) -> TASKTYPE {
+#ifndef MRA_ENABLE_HOST
+        const size_type N = in_node.count();
+        SparsityInfo sp(N, SparsityInfo::InitType::AllZero);
+        size_type n_nonzero = 0;
+        for (size_type i = 0; i < N; ++i) {
+          if (!in_node.is_zero(i)) { sp.set_nonzero(i); ++n_nonzero; }
+        }
+        FunctionsCompressedNode<T, NDIM> out(key, sp, K, ttg::scope::Allocate);
+        out.set_ns(in_node.is_ns());
+        for (size_type i = 0; i < N; ++i) {
+          for (size_type c = 0; c < Key<NDIM>::num_children(); ++c) {
+            out.set_child_leaf(i, c, in_node.is_child_leaf(i, c));
+          }
+        }
+        detail::conv_compact_counters[0].fetch_add(1, std::memory_order_relaxed);
+        detail::conv_compact_counters[1].fetch_add(in_node.buffer().size() * sizeof(T), std::memory_order_relaxed);
+        detail::conv_compact_counters[2].fetch_add(out.buffer().size() * sizeof(T), std::memory_order_relaxed);
+        co_await ttg::device::select(out.buffer(), in_node.buffer());
+        auto in_view = in_node.coeffs().current_view();
+        auto out_view = out.coeffs().current_view();
+        if (enable_conv_batching) {
+          /* the sparsity of the compact node is pushed by the leader along with the batch */
+          auto batch = co_await ttg::device::coop<Key<NDIM>>(in_view, in_view, out_view, out.coeffs(),
+                                                             N, n_nonzero);
+          if (batch.is_leader()) {
+            detail::submit_merge_batch<T, NDIM>(*compact_pool, batch.size(), [&](std::size_t m) {
+              auto& b = batch[m];
+              return std::forward_as_tuple(b.template get<0>(), b.template get<1>(), b.template get<2>(),
+                                           b.template get<3>(), b.template get<4>(), b.template get<5>());
+            }, K, fns->num_functions());
+          }
+        } else {
+          auto sparseman = make_sparsity_manager(out);
+          sparseman.populate_device_sparsity();
+          submit_merge_kernel<NDIM>(key, in_view, in_view, out_view, N, n_nonzero, K,
+                                    ttg::device::current_stream());
+        }
+        co_await ttg::device::send<0>(key, std::move(out));
+#else
+        throw std::logic_error("ConvCompact: compaction is not used in host builds");
+#endif // MRA_ENABLE_HOST
+      }, ttg::edges(to_compact), ttg::edges(accumulate_to_adjust_leaf), "ConvCompact");
 
     /***************************************************************************************
      * Task that receives the final output node and its children (or an empty node) and
@@ -2403,6 +2539,7 @@ namespace mra {
       //rebalance_down->set_keymap(procmap);
       shell0_tt->set_keymap(procmap);
       adjust_leaf_info_tt->set_keymap(procmap);
+      compact_tt->set_keymap(procmap);
       accumulate_dispatch->set_keymap(procmap);
       accumulate_tt->set_keymap([=](const detail::KeyPair<NDIM>& kp) { return procmap(kp.dest); });
       route_tt->set_keymap([=](const detail::KeyPair<NDIM>& kp) { return procmap(kp.dest); });
@@ -2424,6 +2561,7 @@ namespace mra {
       //rebalance_down->set_devicemap(devicemap);
       shell0_tt->set_devicemap(devicemap);
       adjust_leaf_info_tt->set_devicemap(devicemap);
+      compact_tt->set_devicemap(devicemap);
       accumulate_dispatch->set_devicemap(devicemap);
       accumulate_tt->set_devicemap([=](const detail::KeyPair<NDIM>& kp) { return devicemap(kp.dest); });
       route_tt->set_devicemap([=](const detail::KeyPair<NDIM>& kp) { return devicemap(kp.dest); });
@@ -2468,6 +2606,9 @@ namespace mra {
       norm_tt->set_batch_matcher(
           [](const mra::Key<NDIM>&, const mra::Key<NDIM>&) { return true; },
           max_batch_size);
+      compact_tt->set_batch_matcher(
+          [](const mra::Key<NDIM>&, const mra::Key<NDIM>&) { return true; },
+          max_batch_size);
     }
 #endif // MRA_ENABLE_HOST
 
@@ -2475,7 +2616,7 @@ namespace mra {
 
     auto ins = std::make_tuple(screener_tt->template in<0>());
     auto outs = std::make_tuple(adjust_leaf_info_tt->template out<2>());
-    std::vector<std::unique_ptr<ttg::TTBase>> ops(11);
+    std::vector<std::unique_ptr<ttg::TTBase>> ops(12);
     ops[0] = std::move(up_contributions_tt);
     ops[1] = std::move(down_contributions_tt);
     ops[2] = std::move(norm_tt);
@@ -2487,6 +2628,7 @@ namespace mra {
     ops[8] = std::move(route_tt);
     ops[9] = std::move(apply_tt);
     ops[10] = std::move(sum_tt);
+    ops[11] = std::move(compact_tt);
     //ops[8] = std::move(dispatch_adjust_parent_tt);
     //ops[9] = std::move(adjust_parent_tt);
 

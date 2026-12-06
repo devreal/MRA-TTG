@@ -31,7 +31,7 @@ if (MRA_ENABLE_EXPLICIT_INSTANTIATION)
     kernels/compress.cc kernels/reconstruct.cc kernels/multiply.cc kernels/fcoeffs.cc
     kernels/derivative.cc kernels/convolution.cc
     kernels/concat.cc kernels/gaxpy.cc kernels/generate_op1d.cc kernels/gradient_compressed.cc
-    kernels/inner_product.cc
+    kernels/inner_product.cc kernels/merge.cc
     kernels/multiply_compressed.cc kernels/norm.cc kernels/simple_norm.cc kernels/sup_bound.cc
     kernels/transform_functions.cc kernels/truncate.cc)
 endif()
