@@ -269,7 +269,30 @@ namespace mra {
       }
       return true;
     }
+
+    /* Counts of the screener's contributions (source box -> neighbor box, shell 0 not included)
+     * in convolutions with a destination screen: those that passed the operator test
+     * (opnorm*cnorm), and of them, those the destination screen dropped (no function's
+     * opnorm*cnorm*dn significant at the neighbor). See conv_screen_stats(). */
+    inline std::atomic<std::uint64_t> conv_screen_candidates{0};
+    inline std::atomic<std::uint64_t> conv_screen_pruned{0};
+
+    /* MRA_CONV_SCREEN_PRUNE=0: the screener still counts what the destination screen would drop
+     * but keeps the contributions (the kernels screen them as before) */
+    inline bool conv_screen_prune_enabled() {
+      static const bool enabled = [] {
+        const char* e = std::getenv("MRA_CONV_SCREEN_PRUNE");
+        return !(e && e[0] == '0');
+      }();
+      return enabled;
+    }
   } // namespace detail
+
+  /** The screener's contribution counts since the last call (candidates, pruned), see
+   *  detail::conv_screen_candidates; resets them. Local to the process. */
+  inline std::pair<std::uint64_t, std::uint64_t> conv_screen_stats() {
+    return {detail::conv_screen_candidates.exchange(0), detail::conv_screen_pruned.exchange(0)};
+  }
 
 
   /**
@@ -754,7 +777,7 @@ namespace mra {
      *       Taking the raw pointer here is a dirty hack!
      */
     auto screener_tt = ttg::make_tt<Space>(
-      [&, K, thresh, truncate_mode, cell_min_width, fac, name, chunk_size, up_tt_ptr = up_contributions_tt.get(), down_tt_ptr = down_contributions_tt.get()](
+      [&, K, thresh, truncate_mode, cell_min_width, fac, name, chunk_size, screen, up_tt_ptr = up_contributions_tt.get(), down_tt_ptr = down_contributions_tt.get()](
                               const mra::Key<NDIM>& key,
                               const mra::FunctionsCompressedNode<T, NDIM>& in_node,
                               const DenseTensor<T, 1>& cnorms) -> TASKTYPE {
@@ -855,6 +878,16 @@ namespace mra {
           std::vector<typename mra::GaussianConvolutionOperator<T, NDIM>::opnorms_pointer_type> disp_opnorms;
 #endif // MRA_ENABLE_HOST
           const size_type fn_offset = fns->global_offset(key);
+          /* The destination screen (see ConvolutionScreen): a contribution to a neighbor is kept
+           * only if some function's opnorm*cnorm*dn there is significant, dn being its screen
+           * factor at the neighbor. The shells are still walked (and ended) by opnorm*cnorm alone,
+           * since dn need not decay with distance. Factors per position in mad_disps, looked up
+           * once per neighbor: empty until looked up, {} after a screen that declined (dn = 1). */
+          const bool dest_screen = bool(screen);
+          const bool prune = dest_screen && detail::conv_screen_prune_enabled();
+          std::vector<std::optional<std::vector<T>>> disp_dn;
+          std::vector<detail::KeyPair<NDIM>> candidates; // passed the operator test (counted only with a screen)
+          std::vector<detail::KeyPair<NDIM>> screened;   // of them, kept by the destination screen
           for (int i = 0; i < N; ++i) {
             // we may have either one operator for all functions or one operator per function
             // (by the function's index in the whole set: the key's batch starts at fn_offset)
@@ -867,6 +900,9 @@ namespace mra {
               disp_opnorms.assign(mad_disps.size(), nullptr);
             }
 #endif // MRA_ENABLE_HOST
+            if (dest_screen && (op.count() != 1 || disp_dn.empty())) {
+              disp_dn.assign(mad_disps.size(), std::nullopt);
+            }
             int nused = 1, nvalid = 1;
             std::optional<double> real_last_distsq;
             std::optional<std::uint64_t> lattice_last_distsq;
@@ -927,12 +963,33 @@ namespace mra {
               //          << " op norm " << op_data->norm << " fac " << fac << " tol/fac " << tol/fac << std::endl;
               if (opnorm * cnorm_view(i) > tol / fac) {
                 assert(neighbor_key.level() == key.level() && "neighbor key should be at the same level as the current key");
-                if (std::find(contributions.begin(), contributions.end(), detail::KeyPair<NDIM>{key, neighbor_key}) == contributions.end()) {
-                  contributions.push_back({key, neighbor_key});
+                const detail::KeyPair<NDIM> pair{key, neighbor_key};
+                bool keep = true;
+                if (dest_screen) {
+                  if (std::find(candidates.begin(), candidates.end(), pair) == candidates.end()) {
+                    candidates.push_back(pair);
+                  }
+                  auto& dn = disp_dn[disp_idx];
+                  if (!dn) {
+                    dn.emplace(N);
+                    if (!screen(neighbor_key, fn_offset, N, dn->data())) dn->clear();
+                  }
+                  keep = dn->empty() || opnorm * cnorm_view(i) * (*dn)[i] > tol / fac;
+                  if (keep && std::find(screened.begin(), screened.end(), pair) == screened.end()) {
+                    screened.push_back(pair);
+                  }
+                }
+                if ((keep || !prune) &&
+                    std::find(contributions.begin(), contributions.end(), pair) == contributions.end()) {
+                  contributions.push_back(pair);
                 }
                 nused++;
               }
             }
+          }
+          if (dest_screen) {
+            detail::conv_screen_candidates.fetch_add(candidates.size(), std::memory_order_relaxed);
+            detail::conv_screen_pruned.fetch_add(candidates.size() - screened.size(), std::memory_order_relaxed);
           }
           //std::cout << "SCREEN " << key << " computed contributions " << contributions.size() << std::endl;
         }
