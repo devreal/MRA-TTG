@@ -186,11 +186,12 @@ namespace mra {
     void submit_norm_batch_leader(
       BatchView& batch,
       GroupedBatchPoolRegistry<NormBatchArg<T, NDIM>>& registry,
-      size_type K)
+      size_type K,
+      const char* label = "norm") /* the NVTX range of the launch */
     {
       using arg_t = NormBatchArg<T, NDIM>;
       if (!batch.is_leader()) return;
-      BatchRange batch_range("norm", batch.size());
+      BatchRange batch_range(label, batch.size());
 
       const std::size_t nb = batch.size();
       size_type total_blocks = 0;

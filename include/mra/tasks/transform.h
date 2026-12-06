@@ -321,7 +321,7 @@ namespace mra {
         auto node_view = node.coeffs().current_view();
         T* norm_result_ptr = normsq.data();
         auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N);
-        detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K);
+        detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K, "norm:transform-screen");
         co_await ttg::device::wait();
       } else
 #endif // MRA_ENABLE_HOST
@@ -337,7 +337,7 @@ namespace mra {
         if (enable_batching) {
           T* norm_result_ptr = norm_result_view.data();
           auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N);
-          detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K);
+          detail::submit_norm_batch_leader<T, NDIM>(batch, *norm_pool, K, "norm:transform-screen");
         } else
 #endif // MRA_ENABLE_HOST
         {
