@@ -8,6 +8,7 @@
 #include <vector>
 #include "mra/misc/types.h"
 #include "mra/tensor/dimensions.h"
+#include <ttg/serialization.h>
 
 namespace mra {
 
@@ -948,14 +949,20 @@ namespace mra {
 
 
   /**
-   * Encoding of sparsity information using ranges.
+   * Host-side sparsity of the functions of a tensor or node (dimension 0).
    *
-   * This encoding is more efficient than SparseArrayBase but is less flexible
-   * with a higher cost for updates. Also does not support concurrent updates on the device.
+   * Stores one detail::SparsityState byte per function, so queries and updates are O(1)
+   * and the counts are kept up to date. The state is only turned into ranges of
+   * contiguous functions for serialization, which keeps messages small.
+   *
+   * The byte array is sized lazily: entries beyond its size read as sparse, and an
+   * update grows it to count() (Derived::dim(0) may not be known when the base is
+   * constructed, e.g. during deserialization).
+   *
+   * (The name is historical: this used to keep lists of ranges, whose linear
+   * lookups made per-function loops quadratic in the number of functions.)
    *
    * \tparam ValueT The type of the values used by the owning container.
-   *                Sparsity will ensure proper alignment for this type but will
-   *                repurpose the memory to the type needed to encode sparsity.
    */
   template<typename Derived, typename ValueT>
   struct RangeSparsityBase {
@@ -963,35 +970,30 @@ namespace mra {
     using sparsity_type = RangeSparsityBase<Derived, value_type>;
 
   private:
-    class sparsity_iterator {
-      using iter_type = typename std::vector<detail::Range>::const_iterator;
-      iter_type m_iter, m_end;
-      size_type m_id = 0;
+    using state_type = detail::SparsityState;
 
-    public:
-      sparsity_iterator(const iter_type& ranges_iter, const iter_type& ranges_end)
-      : m_iter(ranges_iter)
-      , m_end(ranges_end)
-      {
-        if (m_iter != m_end) {
-          m_id = m_iter->from;
-        }
+    class sparsity_iterator {
+      const state_type* m_data = nullptr;
+      size_type m_id = 0, m_end = 0;
+      state_type m_mask = state_type::SPARSE;
+
+      void skip() {
+        while (m_id < m_end && !(m_data[m_id] & m_mask)) ++m_id;
       }
 
+    public:
+      sparsity_iterator(const state_type* data, size_type id, size_type end, state_type mask)
+      : m_data(data), m_id(id), m_end(end), m_mask(mask)
+      { skip(); }
+
       sparsity_iterator& operator++() {
-        if (m_iter->to == m_id) {
-          ++m_iter;
-          if (m_iter != m_end) {
-            m_id = m_iter->from;
-          }
-        } else {
-          ++m_id;
-        }
+        ++m_id;
+        skip();
         return *this;
       }
 
       bool operator==(const sparsity_iterator& other) const {
-        return m_iter == other.m_iter && (m_iter == m_end || m_id == other.m_id);
+        return m_id == other.m_id;
       }
 
       bool operator!=(const sparsity_iterator& other) const {
@@ -1003,89 +1005,45 @@ namespace mra {
       }
     }; // class sparsity_iterator
 
-    std::vector<detail::Range> m_non_zero_ranges;   // ranges of non-zero entries
-    std::vector<detail::Range> m_allocated_ranges;  // ranges of allocated entries
+    std::vector<state_type> m_state; // one entry per function, may be shorter than count()
+    size_type m_num_nonzero = 0;
+    size_type m_num_allocated = 0;
 
-    void add(size_type id, std::vector<detail::Range>& ranges) {
-      for (auto it = ranges.begin(); it != ranges.end(); ++it) {
-        if (it->contains(id)) {
-          return;
-        }
-        if (it->is_contiguous(id)) {
-          // extend existing range
-          it->append(id);
-          // check for possible merge with previous range first
-          if (it != ranges.begin()) {
-            auto prev = std::prev(it);
-            if (prev->is_contiguous(it->from)) {
-              // merge with previous range; it is now invalid, use prev
-              prev->to = it->to;
-              it = ranges.erase(it);  // it now points to element after the erased one
-              it = prev;              // step back so the next-merge check uses the merged range
-            }
-          }
-          // check for possible merge with next range
-          auto next = std::next(it);
-          if (next != ranges.end() && it->is_contiguous(next->from)) {
-            // merge with next range
-            it->to = next->to;
-            ranges.erase(next);
-          }
-          return;
-        }
-        if (id < it->from) {
-          // insert before the current range
-          auto next = ++it;
-          auto prev = --it;
-          if (next != ranges.end() && next->from == id+1) {
-            // append to front
-            next->from = id;
-          } else if (it != ranges.begin() && prev->to == id-1) {
-            // append to back
-            prev->to = id;
-          } else {
-            // insert new range
-            ranges.insert(it, detail::Range(id));
-          }
-          return;
-        }
-      }
-      // add to the end
-      ranges.push_back(detail::Range(id));
+    state_type state(size_type id) const {
+      return id < m_state.size() ? m_state[id] : state_type::SPARSE;
     }
 
-    void remove(size_type id, std::vector<detail::Range>& ranges) {
-      for (auto it = ranges.begin(); it != ranges.end(); ++it) {
-        if (it->contains(id)) {
-          if (it->from == it->to) {
-            /* remove entire range */
-            ranges.erase(it);
-          } else if (it->from == id) {
-            /* remove from beginning of range */
-            it->from++;
-          } else if (it->to == id) {
-            /* remove from end of range */
-            it->to--;
-          } else {
-            /* split the range: save original end before modifying it */
-            auto original_to = it->to;
-            auto next = it + 1;
-            it->to = id - 1;
-            ranges.insert(next, detail::Range(id + 1, original_to));
-          }
-          return;
-        }
+    void set_state(size_type id, state_type s) {
+      if (id >= m_state.size()) {
+        if (s == state_type::SPARSE) return;
+        m_state.resize(std::max<size_type>(count(), id + 1), state_type::SPARSE);
       }
+      const state_type old = m_state[id];
+      m_num_nonzero   += (s & state_type::NONZERO)   - (old & state_type::NONZERO);
+      m_num_allocated += (s & state_type::ALLOCATED) - (old & state_type::ALLOCATED);
+      m_state[id] = s;
     }
 
-    bool contains(size_type id, const std::vector<detail::Range>& ranges) const {
-      assert(count() > 0 || ranges.empty());
-      for (const auto& r : ranges) {
-        if (r.contains(id)) {
-          return true;
+    static state_type with(state_type a, state_type b) {
+      return static_cast<state_type>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
+    }
+
+    static state_type without(state_type a, state_type b) {
+      return static_cast<state_type>(static_cast<std::uint8_t>(a) & ~static_cast<std::uint8_t>(b));
+    }
+
+    /* the ranges of the entries with `mask` set (the serialized form) */
+    std::vector<detail::Range> ranges_of(state_type mask) const {
+      std::vector<detail::Range> ranges;
+      for (size_type i = 0; i < m_state.size(); ++i) {
+        if (!(m_state[i] & mask)) continue;
+        if (!ranges.empty() && ranges.back().to + 1 == static_cast<ssize_type>(i)) {
+          ranges.back().to = i;
+        } else {
+          ranges.emplace_back(i);
         }
       }
-      return false;
+      return ranges;
     }
 
     // allow other base classes access
@@ -1104,10 +1062,24 @@ namespace mra {
     /* copy construction allocates memory */
     RangeSparsityBase(const RangeSparsityBase&) = delete;
 
-    /* move construction */
-    RangeSparsityBase(RangeSparsityBase&& other) = default;
+    /* move construction, leaves other without sparsity */
+    RangeSparsityBase(RangeSparsityBase&& other)
+    : m_state(std::move(other.m_state))
+    , m_num_nonzero(std::exchange(other.m_num_nonzero, 0))
+    , m_num_allocated(std::exchange(other.m_num_allocated, 0))
+    {
+      other.m_state.clear();
+    }
 
-    RangeSparsityBase& operator=(RangeSparsityBase&& other) = default;
+    RangeSparsityBase& operator=(RangeSparsityBase&& other) {
+      if (this != &other) {
+        m_state = std::move(other.m_state);
+        other.m_state.clear();
+        m_num_nonzero = std::exchange(other.m_num_nonzero, 0);
+        m_num_allocated = std::exchange(other.m_num_allocated, 0);
+      }
+      return *this;
+    }
 
     RangeSparsityBase& operator=(const RangeSparsityBase& other) = delete;
 
@@ -1123,62 +1095,50 @@ namespace mra {
 
     /* returns true if value is not zero */
     bool is_nonzero(size_type id) const {
-      return contains(id, m_non_zero_ranges);
+      return state(id) & state_type::NONZERO;
     }
 
     bool is_zero(size_type id) const {
-      return !contains(id, m_non_zero_ranges);
+      return !is_nonzero(id);
     }
 
     SCOPE bool is_any_nonzero() const {
-      return !m_non_zero_ranges.empty();
+      return m_num_nonzero > 0;
     }
 
     SCOPE bool is_all_nonzero() const {
-      return m_non_zero_ranges.size() == 1 && m_non_zero_ranges[0].from == 0 && m_non_zero_ranges[0].to == count() - 1;
+      return count() > 0 && m_num_nonzero == count();
     }
 
     /**
      * Returns true if the given id is allocated.
      */
     bool is_allocated(size_type id) const {
-      return contains(id, m_allocated_ranges);
+      return state(id) & state_type::ALLOCATED;
     }
 
     /**
      * The number of non-zero entries.
      */
     size_type count_nonzero() const {
-      size_type res = 0;
-      for (const auto& r : m_non_zero_ranges) {
-        res += r.to - r.from + 1;
-      }
-      return res;
+      return m_num_nonzero;
     }
 
     /**
      * The number of allocated entries (non-zero or zero).
      */
     size_type count_allocated() const {
-      size_type res = 0;
-      for (const auto& r : m_allocated_ranges) {
-        res += r.to - r.from + 1;
-      }
-      return res;
+      return m_num_allocated;
     }
 
     /**
-     * The offset of a given id, i.e., the sum of
-     * all non-zero entries before the given id.
+     * The offset of a given id, i.e., the number of allocated entries before it.
      */
     size_type offset(size_type id) const {
       size_type offset = 0;
-      for (const auto& r : m_allocated_ranges) {
-        if (r.to < id) {
-          offset += r.to - r.from + 1;
-        } else {
-          return offset + id - r.from;
-        }
+      const size_type n = std::min<size_type>(id, m_state.size());
+      for (size_type i = 0; i < n; ++i) {
+        offset += (m_state[i] & state_type::ALLOCATED);
       }
       return offset;
     }
@@ -1187,23 +1147,21 @@ namespace mra {
      * Mark the given id as allocated and non-zero.
      */
     void set_nonzero(size_type id) {
-      add(id, m_non_zero_ranges);
-      // if it's nonzero it's also allocated
-      add(id, m_allocated_ranges);
+      set_state(id, state_type::NONZERO_ALLOCATED);
     }
 
     /**
-     * Mark the given id as allocated only, if it was allocated before.
-     * Otherwise the id is marked as unallocated and zero.
+     * Mark the given id as allocated, keeping whether it is non-zero.
      */
     void set_allocated(size_type id) {
-      add(id, m_allocated_ranges);
+      set_state(id, with(state(id), state_type::ALLOCATED));
     }
 
     /* Mark all as zero */
     void set_all_zero() {
-      m_non_zero_ranges.clear();
-      m_allocated_ranges.clear();
+      m_state.clear();
+      m_num_nonzero = 0;
+      m_num_allocated = 0;
     }
 
     /* Mark all as zero */
@@ -1215,27 +1173,24 @@ namespace mra {
      * Mark all ids as allocated and non-zeros
      */
     void set_all_nonzero() {
-      m_non_zero_ranges.clear();
-      m_non_zero_ranges.emplace_back(0, count() - 1);
-      m_allocated_ranges.clear();
-      m_allocated_ranges.emplace_back(0, count() - 1);
-      assert(m_allocated_ranges.size() == 1);
+      m_state.assign(count(), state_type::NONZERO_ALLOCATED);
+      m_num_nonzero = m_num_allocated = count();
     }
 
     /**
      * Mark all ids as allocated only.
      */
     void set_all_allocated() {
-      m_allocated_ranges.clear();
-      m_allocated_ranges.emplace_back(0, count() - 1);
-      assert(m_allocated_ranges.size() == 1);
+      m_state.resize(std::max<size_type>(count(), m_state.size()), state_type::SPARSE);
+      for (auto& s : m_state) s = with(s, state_type::ALLOCATED);
+      m_num_allocated = m_state.size();
     }
 
     /**
      * Mark the given id as and zero. It will still be marked as allocated.
      */
     void set_zero(size_type id) {
-      remove(id, m_non_zero_ranges);
+      set_state(id, without(state(id), state_type::NONZERO));
     }
 
     /**
@@ -1243,73 +1198,61 @@ namespace mra {
      * Marks it both zero and not allocated.
      */
     void remove(size_type id) {
-      remove(id, m_non_zero_ranges);
-      remove(id, m_allocated_ranges);
+      set_state(id, state_type::SPARSE);
     }
 
     /* apply sparsity information from input
-     * the count must be the same on both sparsity objects
-     * and both sparsity objects must point to the same memory space */
+     * the count must be the same on both sparsity objects */
     template<typename Derived_, typename Value_>
     void apply_sparsity(const SparseArrayBase<Derived_, Value_>& s) {
-      m_non_zero_ranges.clear();
-      m_allocated_ranges.clear();
-      detail::Range ra  = {-1, -1}; // range for allocated entries
-      detail::Range rnz = {-1, -1}; // range for nonzero entries
-      auto add_to_range = [&](size_type i, detail::Range& r, std::vector<detail::Range>& ranges) {
-        if (r.is_contiguous(i)) {
-          r.append(i);
-        } else {
-          if (!r.is_empty()) {
-            ranges.push_back(r);
-          }
-          r = detail::Range(i);
-        }
-      };
-      /* iterate over all entries and form the ranges for non-zero and allocated elements */
+      set_all_zero();
       for (size_type i = 0; i < count(); ++i) {
         if (s.is_nonzero(i)) {
-          add_to_range(i, rnz, m_non_zero_ranges);
-          add_to_range(i, ra,  m_allocated_ranges);
+          set_state(i, state_type::NONZERO_ALLOCATED);
         } else if (s.is_allocated(i)) {
-          add_to_range(i, ra,  m_allocated_ranges);
+          set_state(i, state_type::ALLOCATED);
         }
       }
     }
 
     /* apply sparsity information from input
-     * the count must be the same on both sparsity objects
-     * and both sparsity objects must point to the same memory space */
+     * the count must be the same on both sparsity objects */
     template<typename Derived_, typename Value_>
     void apply_sparsity(const RangeSparsityBase<Derived_, Value_>& s) {
-      m_non_zero_ranges = s.m_non_zero_ranges;
-      m_allocated_ranges = s.m_allocated_ranges;
+      m_state = s.m_state;
+      m_num_nonzero = s.m_num_nonzero;
+      m_num_allocated = s.m_num_allocated;
     }
 
     /**
      * Writes the SparseArrayBase byte encoding of the first n entries into dest
-     * in O(n + #ranges), walking the ranges directly instead of querying
-     * is_nonzero()/is_allocated() per index. Used by detail::sparsity_to_bytes.
-     * Relies on every non-zero entry also being allocated.
+     * (the same encoding as the stored state). Used by detail::sparsity_to_bytes.
      */
     void to_bytes(detail::SparsityState* dest, size_type n) const {
-      std::fill(dest, dest + n, detail::SparsityState::SPARSE);
-      auto fill_ranges = [&](const std::vector<detail::Range>& ranges, detail::SparsityState state) {
-        for (const auto& r : ranges) {
-          assert(r.from >= 0 && r.from <= r.to);
-          if (static_cast<size_type>(r.from) >= n) continue;
-          const size_type to = std::min(static_cast<size_type>(r.to) + 1, n);
-          std::fill(dest + r.from, dest + to, state);
-        }
-      };
-      fill_ranges(m_allocated_ranges, detail::SparsityState::ALLOCATED);
-      fill_ranges(m_non_zero_ranges,  detail::SparsityState::NONZERO_ALLOCATED);
+      const size_type m = std::min<size_type>(n, m_state.size());
+      std::copy(m_state.begin(), m_state.begin() + m, dest);
+      std::fill(dest + m, dest + n, state_type::SPARSE);
     }
 
 
+    /* serialized as ranges of non-zero and of allocated entries */
     template <typename Archive>
     void serialize(Archive &ar) {
-      ar & m_non_zero_ranges & m_allocated_ranges;
+      if constexpr (ttg::detail::is_output_archive_v<Archive>) {
+        auto nonzero = ranges_of(state_type::NONZERO);
+        auto allocated = ranges_of(state_type::ALLOCATED);
+        ar & nonzero & allocated;
+      } else {
+        std::vector<detail::Range> nonzero, allocated;
+        ar & nonzero & allocated;
+        set_all_zero();
+        for (const auto& r : allocated) {
+          for (ssize_type i = r.from; i <= r.to; ++i) set_state(i, state_type::ALLOCATED);
+        }
+        for (const auto& r : nonzero) {
+          for (ssize_type i = r.from; i <= r.to; ++i) set_state(i, state_type::NONZERO_ALLOCATED);
+        }
+      }
     }
 
     template <typename Archive>
@@ -1320,22 +1263,21 @@ namespace mra {
     using iterator = sparsity_iterator;
 
     iterator begin_nonzero() const {
-      return iterator(m_non_zero_ranges.begin(), m_non_zero_ranges.end());
+      return iterator(m_state.data(), 0, m_state.size(), state_type::NONZERO);
     }
 
     iterator end_nonzero() const {
-      return iterator(m_non_zero_ranges.end(), m_non_zero_ranges.end());
+      return iterator(m_state.data(), m_state.size(), m_state.size(), state_type::NONZERO);
     }
 
     iterator begin_allocated() const {
-      return iterator(m_allocated_ranges.begin(), m_allocated_ranges.end());
+      return iterator(m_state.data(), 0, m_state.size(), state_type::ALLOCATED);
     }
 
     iterator end_allocated() const {
-      return iterator(m_allocated_ranges.end(), m_allocated_ranges.end());
+      return iterator(m_state.data(), m_state.size(), m_state.size(), state_type::ALLOCATED);
     }
   };
-
 
   template<typename Derived, typename ValueType>
   struct sparsity_traits<RangeSparsityBase<Derived, ValueType>> {

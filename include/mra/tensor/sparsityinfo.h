@@ -74,10 +74,7 @@ namespace mra {
     void nonzero_if_any(const Nodes&... nodes) {
       check_valid();
       for (size_type i = 0; i < m_num_functions; ++i) {
-        bool any_nonzero = (nodes.sparsity().is_nonzero(i) || ...);
-        std::array<bool, sizeof...(Nodes)> nonzero_array = { nodes.sparsity().is_nonzero(i)... };
-        std::array<size_type, sizeof...(Nodes)> size_array = { static_cast<size_type>(nodes.sparsity().count())... };
-        if (any_nonzero) {
+        if ((nodes.sparsity().is_nonzero(i) || ...)) {
           base_type::set_nonzero(i);
         } else {
           base_type::remove(i);
