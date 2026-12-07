@@ -401,6 +401,7 @@ namespace mra {
       SparseTensorView<T, NDIM+1> ns;
       size_type n = 0;
       size_type n_nonzero = 0;
+      T* ns_norms = nullptr; // the norms of ns's functions, or nullptr (see ReconstructBatchArg)
     };
 
   } // namespace detail
@@ -922,7 +923,7 @@ namespace mra {
 
       auto add_arg = [&](const launch_t& l) {
         slot.args.emplace_back(l.key, l.node, l.from_parent, l.r_arr, SparseTensorView<T, NDIM+1>{}, l.ns, l.n,
-                               static_cast<T*>(nullptr));
+                               l.ns_norms);
         slot.offsets.push_back(slot.offsets.back() + l.n_nonzero);
       };
       /* step 1, with the sparsity of every member */

@@ -8,6 +8,7 @@
 #include <vector>
 #include <iostream>
 #include "mra/kernels.h"
+#include "mra/misc/device_wait.h"
 #include "mra/misc/batch_size.h"
 #include "mra/misc/key.h"
 #include "mra/misc/types.h"
@@ -57,8 +58,13 @@ namespace detail {
     const bool with_norms = norms_out.has_value();
     ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>> norms_edge = with_norms ? *norms_out
                                                                               : ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>();
-    if (with_norms && (!ToNS || !mra::batching_enabled())) {
-      throw std::runtime_error(name + ": norms of the non-standard nodes need make_nonstandard and batching");
+#ifdef MRA_ENABLE_HOST
+    const bool device_batching = false;
+#else
+    const bool device_batching = mra::batching_enabled();
+#endif
+    if (with_norms && (!ToNS || !device_batching)) {
+      throw std::runtime_error(name + ": norms of the non-standard nodes need make_nonstandard and batching on a device");
     }
     // Batching is controlled process-wide via mra::set_batch_size(), not per
     // call here -- see mra/misc/batch_size.h. Read once, at graph-construction
@@ -456,6 +462,16 @@ namespace detail {
 #endif // MRA_ENABLE_HOST
       norms.verify();
 #endif // MRA_CHECK_NORMS
+
+#if !defined(MRA_ENABLE_HOST) && !defined(MRA_CHECK_NORMS)
+      /* make_nonstandard: the sends are prepared once the batch completed, on a worker rather
+       * than by the device scheduler (see MRA_WAIT_FINAL); its outputs stay on the device (the
+       * norms are host memory written by the kernel). make_reconstruct's leaves may go to a
+       * host consumer, which wait_final would make push them out, so it does not wait. */
+      if constexpr (ToNS) {
+        MRA_WAIT_FINAL();
+      }
+#endif
 
       // send result to the output
       //std::cout << name << " " << key << " result " << result << std::endl;

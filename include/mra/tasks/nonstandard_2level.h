@@ -1,10 +1,12 @@
 #ifndef MRA_TASKS_NONSTANDARD_2LEVEL_H
 #define MRA_TASKS_NONSTANDARD_2LEVEL_H
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +15,7 @@
 
 #include "mra/kernels.h"
 #include "mra/misc/batch_size.h"
+#include "mra/misc/device_wait.h"
 #include "mra/misc/key.h"
 #include "mra/misc/types.h"
 #include "mra/misc/functiondata.h"
@@ -56,7 +59,7 @@ namespace mra {
    * the key into the scaling coefficients of its children (step 1) and, for every child
    * where some function continues, [s|d] there into those of the grandchildren (step 2),
    * emitting the non-standard blocks at the key and at those children. Same output as
-   * make_nonstandard; NDIM=3 only.
+   * make_nonstandard, also its norms (norms_out, batched); NDIM=3 only.
    *
    * Where the tasks are depends on the maps (TwoLevelPlan): a key and its children are
    * handled by one task only if they map to the same process and device, so a task never
@@ -88,9 +91,23 @@ namespace mra {
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> out,
     const std::string& name = "nonstandard",
     ProcMap procmap = {},
-    DeviceMap devicemap = {})
+    DeviceMap devicemap = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>> norms_out = std::nullopt)
   {
     static_assert(NDIM == 3, "make_nonstandard_2level: NDIM=3 only");
+    /* with norms_out (batched only), as make_nonstandard: the norm of each function of every
+     * node sent on `out`, computed by the launch that forms it, sent at its key */
+    const bool with_norms = norms_out.has_value();
+    ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>> norms_edge =
+        with_norms ? *norms_out : ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>();
+#ifdef MRA_ENABLE_HOST
+    const bool device_batching = false;
+#else
+    const bool device_batching = mra::batching_enabled();
+#endif
+    if (with_norms && !device_batching) {
+      throw std::runtime_error(name + ": norms of the non-standard nodes need batching on a device");
+    }
     using key_type = mra::Key<NDIM>;
     using cnode_type = mra::FunctionsCompressedNode<T, NDIM>;
     using combined_type = mra::CombinedReconstructedNode<T, NDIM>;
@@ -101,7 +118,7 @@ namespace mra {
     /* static: the lambdas below use them without capturing them */
     static constexpr size_type num_children = key_type::num_children();
     static constexpr size_type num_terminals = num_children + 1; // the node and its children
-    constexpr const int OUT = 0, S = 1;
+    constexpr const int OUT = 0, S = 1, NORMS = 2;
 
     const plan_type plan{procmap, devicemap};
 
@@ -178,7 +195,7 @@ namespace mra {
     };
     auto primer_tt = ttg::make_tt<Space>(std::move(primer_fn), ttg::edges(in), ttg::edges(primer_e), name + "-primer");
 
-    auto task_fn = [&functiondata, fns, K, name, plan, enable_batching, batch_pool](
+    auto task_fn = [&functiondata, fns, K, name, plan, enable_batching, batch_pool, with_norms](
                      const key_type& key, const cnode_type& node,
                      const cnode_type& n0, const cnode_type& n1, const cnode_type& n2, const cnode_type& n3,
                      const cnode_type& n4, const cnode_type& n5, const cnode_type& n6, const cnode_type& n7,
@@ -266,6 +283,23 @@ namespace mra {
       if (down.num_slots() > 0) down.allocate();
       if (scratch.num_slots() > 0) scratch.allocate();
 
+      /* the norms of the non-standard blocks (with_norms): host memory only, written by the
+       * kernel (see ReconstructBatchArg); empty with an empty block */
+      mra::DenseTensor<T, 1> norms0;
+      std::array<mra::DenseTensor<T, 1>, num_children> norms_child;
+      auto make_norms = [&](mra::DenseTensor<T, 1>& t, const cnode_type& ns) -> T* {
+        if (!with_norms || ns.empty()) return nullptr;
+        t = mra::DenseTensor<T, 1>(N, ttg::scope::SyncIn);
+        T* p = t.buffer().host_ptr();
+        std::fill(p, p + N, T(0));
+        return p;
+      };
+      T* norms0_ptr = make_norms(norms0, ns0);
+      std::array<T*, num_children> norms_child_ptr{};
+      for (size_type c = 0; c < num_children; ++c) {
+        if (step2[c]) norms_child_ptr[c] = make_norms(norms_child[c], ns_child[c]);
+      }
+
       /* the work items of each launch: the union of the sparsity of its inputs and outputs */
       auto count_work = [N](auto&& is_nonzero) {
         size_type n = 0;
@@ -334,7 +368,7 @@ namespace mra {
                                        if (r_slot[c] < 0) return none;
                                        return two ? scratch.slot_view(r_slot[c]) : down.slot_view(r_slot[c]);
                                      }),
-                                     ns0.coeffs().current_view(), N, n_work0});
+                                     ns0.coeffs().current_view(), N, n_work0, norms0_ptr});
       for (size_type c = 0; c < num_children; ++c) {
         if (!step2[c]) continue;
         launches.push_back(launch_type{key.child_at(c), child_node[c]->coeffs().current_view(),
@@ -343,7 +377,7 @@ namespace mra {
                                          if (g_slot[c][g] < 0) return none;
                                          return down.slot_view(g_slot[c][g]);
                                        }),
-                                       ns_child[c].coeffs().current_view(), N, n_work[c]});
+                                       ns_child[c].coeffs().current_view(), N, n_work[c], norms_child_ptr[c]});
       }
 
 #ifndef MRA_ENABLE_HOST
@@ -393,14 +427,22 @@ namespace mra {
         }
       }
 
+#ifndef MRA_ENABLE_HOST
+      /* the sends are prepared once the batch completed, on a worker (see MRA_WAIT_FINAL) */
+      MRA_WAIT_FINAL();
+#endif // MRA_ENABLE_HOST
+
       /* the non-standard blocks, and the scaling coefficients for the next tasks */
       std::vector<key_type> down_keys;
       for (size_type s = 0; s < down.num_slots(); ++s) down_keys.push_back(down.slot_key(s));
 #ifndef MRA_ENABLE_HOST
       auto sends = ttg::device::forward();
       sends.push_back(ttg::device::send<OUT>(key, std::move(ns0)));
+      if (with_norms) sends.push_back(ttg::device::send<NORMS>(key, std::move(norms0)));
       for (size_type c = 0; c < num_children; ++c) {
-        if (step2[c]) sends.push_back(ttg::device::send<OUT>(key.child_at(c), std::move(ns_child[c])));
+        if (!step2[c]) continue;
+        sends.push_back(ttg::device::send<OUT>(key.child_at(c), std::move(ns_child[c])));
+        if (with_norms) sends.push_back(ttg::device::send<NORMS>(key.child_at(c), std::move(norms_child[c])));
       }
       if (!down_keys.empty()) sends.push_back(ttg::device::broadcast<S>(std::move(down_keys), std::move(down)));
       co_await std::move(sends);
@@ -415,7 +457,7 @@ namespace mra {
 
     auto task_tt = [&]<std::size_t... I>(std::index_sequence<I...>) {
       return ttg::make_tt<Space>(std::move(task_fn), ttg::edges(route_e[I]..., ttg::fuse(s_e, primer_e)),
-                                 ttg::edges(out, s_e), name);
+                                 ttg::edges(out, s_e, norms_edge), name);
     }(std::make_index_sequence<num_terminals>{});
 
     /* routers go where the task that handles their node goes */
