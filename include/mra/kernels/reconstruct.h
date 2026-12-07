@@ -207,9 +207,11 @@ namespace mra {
       concepts::TensorView<NDIM+1> auto& ns_view,
       size_type N,
       size_type tmp_pos,
-      size_type tmp_slot)
+      size_type tmp_slot,
+      T* ns_norms = nullptr)
     {
       const bool is_t0 = (0 == thread_id());
+      SHARED T ns_normsq;
 
       /* pick the r's for this function */
       SHARED std::array<decltype(r_arr[0](0)), Key<NDIM>::num_children()> block_r_arr;
@@ -247,6 +249,16 @@ namespace mra {
       SYNCTHREADS();
       reconstruct_kernel_impl(key, K, accumulate_NS, node, hg, from_parent, s, tmp_node, workspace, block_r_arr, result,
                               ns);
+      /* the norm of the non-standard block of the function, into host memory (see
+       * ReconstructBatchArg): what make_convolution's norm task would compute from it */
+      if (ns_norms != nullptr) {
+        SYNCTHREADS(); // ns is complete
+        if (!ns.empty()) {
+          sumabssq(ns, &ns_normsq);
+          SYNCTHREADS();
+          if (is_t0) ns_norms[fnid] = std::sqrt(ns_normsq);
+        }
+      }
     }
 
 #if defined(MRA_CHECK_NORMS)
@@ -425,7 +437,10 @@ namespace mra {
       std::array<SparseTensorView<T, NDIM+1>, Key<NDIM>::num_children()>, // r_arr (the 8 children)
       SparseTensorView<T, NDIM+1>,                                        // result_view (leaf output)
       SparseTensorView<T, NDIM+1>,                                        // ns_view (non-standard output, may be empty)
-      size_type                                                          // n: number of functions this member contributes
+      size_type,                                                         // n: number of functions this member contributes
+      /* the norms of ns's functions (n values), or nullptr: pinned host memory, written at
+       * its host address (unified addressing) where ns is non-zero */
+      T*
       // No sparsity_offset field anymore: sparsity scatter is done as part
       // of the H2D transfer itself now (see
       // submit_reconstruct_batch_leader/submit_grouped_copy's comments), not
@@ -442,6 +457,7 @@ namespace mra {
       static constexpr std::size_t result_view     = 4;
       static constexpr std::size_t ns_view         = 5;
       static constexpr std::size_t n               = 6;
+      static constexpr std::size_t ns_norms        = 7;
     };
 
     /**
@@ -491,7 +507,7 @@ namespace mra {
                                          std::get<idx::node_view>(arg), shared_tmp, hg,
                                          std::get<idx::from_parent_view>(arg), std::get<idx::r_arr>(arg),
                                          std::get<idx::result_view>(arg), std::get<idx::ns_view>(arg),
-                                         member_N, local_pos, blockIdx.x);
+                                         member_N, local_pos, blockIdx.x, std::get<idx::ns_norms>(arg));
       }
     }
 
@@ -837,7 +853,7 @@ namespace mra {
 
         slot.args.emplace_back(m_key, m_node_view,
                                m_from_parent_view, m_r_arr, m_result_view, m_ns_view,
-                               n);
+                               n, batch[m].template get<10>()); // the norms of ns, or nullptr
 
         slot.offsets[m + 1] = slot.offsets[m] + m_n_nonzero;
       }
@@ -905,7 +921,8 @@ namespace mra {
       slot.sparsity.resize(sparsity_bytes);
 
       auto add_arg = [&](const launch_t& l) {
-        slot.args.emplace_back(l.key, l.node, l.from_parent, l.r_arr, SparseTensorView<T, NDIM+1>{}, l.ns, l.n);
+        slot.args.emplace_back(l.key, l.node, l.from_parent, l.r_arr, SparseTensorView<T, NDIM+1>{}, l.ns, l.n,
+                               static_cast<T*>(nullptr));
         slot.offsets.push_back(slot.offsets.back() + l.n_nonzero);
       };
       /* step 1, with the sparsity of every member */

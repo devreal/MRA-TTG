@@ -374,6 +374,10 @@ namespace mra {
    * 5) Iterate over all contributions we will receive by recursively instantiating a task using the pair of keys that
    *    describe the contribution (source and destination). This task will apply the contribution to the input node and send the result
    *    to the next contribution task in the list of contributions. After the last contribution has been applied we send the result to the output.
+   *
+   * The screening of step 2 needs the norms of the input nodes: with norms_in they arrive there
+   * (e.g. from make_nonstandard, which computes them with the nodes), else a task of the
+   * convolution computes them.
    */
 
   template <typename T, Dimension NDIM, typename FunctionSetT,
@@ -389,7 +393,8 @@ namespace mra {
                         ProcMap procmap = {},
                         DeviceMap devicemap = {},
                         ConvolutionScreen<T, NDIM> screen = {},
-                        bool compact = false) {
+                        bool compact = false,
+                        std::optional<ttg::Edge<mra::Key<NDIM>, DenseTensor<T, 1>>> norms_in = std::nullopt) {
 
     static_assert(NDIM == 3); // TODO: worth fixing?
 
@@ -554,6 +559,7 @@ namespace mra {
     auto up_contributions_tt = ttg::make_tt(
       [=](const mra::Key<NDIM>& key,
           std::vector<detail::KeyPair<NDIM>>&& contributions) {
+        detail::TaskRange task_range("conv:Up", key.level());
         /**
          * Combine contributions from children and send them to the appropriate neighbors and parent.
          * We need to be careful to only send one message per neighbor/parent, so we will combine contributions that go to the same destination.
@@ -624,6 +630,7 @@ namespace mra {
       [=](const Key<NDIM>& key,
           std::vector<detail::KeyPair<NDIM>>&& contributions,
           const mra::FunctionsCompressedNode<T, NDIM>& node) -> TASKTYPE {
+        detail::TaskRange task_range("conv:Down", key.level());
 
 #ifndef MRA_ENABLE_HOST
         auto sends = ttg::device::forward();
@@ -737,6 +744,7 @@ namespace mra {
         contributions.erase(backiter, contributions.end());
 
         assert(contributions.empty() && "All contributions should have been sent!");
+        task_range.end();
 
 #ifndef MRA_ENABLE_HOST
         co_await std::move(sends);
@@ -754,7 +762,14 @@ namespace mra {
     }, num_down_contributions);
 
 
-    ttg::Edge<mra::Key<NDIM>, DenseTensor<T, 1>> norm_edge; // edge to send the cnorms from the screener to the accumulate task
+    /* the norms of the input nodes (cnorms), for the screener: computed by norm_tt, or arriving on
+     * norms_in (e.g. from make_nonstandard, which computes them with the nodes); norm_tt then has
+     * no input and never runs */
+    ttg::Edge<mra::Key<NDIM>, DenseTensor<T, 1>> norm_edge = norms_in ? *norms_in : ttg::Edge<mra::Key<NDIM>, DenseTensor<T, 1>>();
+    ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> norm_input =
+        norms_in ? ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>>("norm-unused") : input;
+    ttg::Edge<mra::Key<NDIM>, DenseTensor<T, 1>> norm_output =
+        norms_in ? ttg::Edge<mra::Key<NDIM>, DenseTensor<T, 1>>("norm-unused") : norm_edge;
 
 
     /****************************************************
@@ -838,7 +853,7 @@ namespace mra {
 #ifndef MRA_ENABLE_HOST
         co_await std::move(sends);
 #endif // MRA_ENABLE_HOST
-      }, ttg::edges(input), ttg::edges(norm_edge), "Norm");
+      }, ttg::edges(norm_input), ttg::edges(norm_output), "Norm");
 
     /**
      * TODO: TTG needs a way to programatically set the number of inputs from within another TT, i.e., from an output to an input terminal.
@@ -1407,6 +1422,7 @@ namespace mra {
           const std::vector<detail::KeyPair<NDIM>>& contributions,
           const std::array<bool, mra::Key<NDIM>::num_children()>& child_empty) -> TASKTYPE {
 
+        detail::TaskRange task_range("conv:AccumulateDispatch", key.level());
         if (conv_stats) conv_stats->record(key.level(), contributions.size());
 
 #ifndef MRA_ENABLE_HOST
@@ -1492,6 +1508,7 @@ namespace mra {
                                         std::integral_constant<std::size_t, 4+Is>{})
           ), ...);
         }(std::make_index_sequence<mra::Key<NDIM>::num_children()>{});
+        task_range.end();
 
 #ifndef MRA_ENABLE_HOST
         co_await std::move(sends);

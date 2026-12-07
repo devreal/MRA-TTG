@@ -48,8 +48,18 @@ namespace detail {
                                                        mra::FunctionsReconstructedNode<T, NDIM>>> out,
     const std::string& name,
     ProcMap procmap,
-    DeviceMap devicemap)
+    DeviceMap devicemap,
+    std::optional<ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>> norms_out = std::nullopt)
   {
+    /* with norms_out (make_nonstandard only, batched): the norm of each function of every
+     * non-standard node sent on `out`, computed by the kernel that forms the node, sent at its
+     * key (an empty tensor with an empty node), as make_convolution's norm task would */
+    const bool with_norms = norms_out.has_value();
+    ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>> norms_edge = with_norms ? *norms_out
+                                                                              : ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>();
+    if (with_norms && (!ToNS || !mra::batching_enabled())) {
+      throw std::runtime_error(name + ": norms of the non-standard nodes need make_nonstandard and batching");
+    }
     // Batching is controlled process-wide via mra::set_batch_size(), not per
     // call here -- see mra/misc/batch_size.h. Read once, at graph-construction
     // time: this bakes the decision into do_reconstruct/its matcher below, so
@@ -104,7 +114,7 @@ namespace detail {
     if constexpr (!std::is_same_v<ProcMap, ttg::Void>) p->set_keymap(procmap);
     if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) p->set_devicemap(devicemap);
 
-    auto do_reconstruct = [&, fns, K, accumulate_NS, name, enable_reconstruct_batching, reconstruct_pool, total_functions](const mra::Key<NDIM>& key,
+    auto do_reconstruct = [&, fns, K, accumulate_NS, name, enable_reconstruct_batching, reconstruct_pool, total_functions, with_norms](const mra::Key<NDIM>& key,
                                             const mra::FunctionsCompressedNode<T, NDIM>& node,
                                             const mra::FunctionsReconstructedNode<T, NDIM>& from_parent) -> TASKTYPE {
       size_type N = fns->num_functions(key);
@@ -213,6 +223,9 @@ namespace detail {
       mra::FunctionsReconstructedNode<T,NDIM> result(key, N);
       // the non-standard node [s|d], only produced if ToNS
       mra::FunctionsCompressedNode<T,NDIM> ns(key, N);
+      // the norms of ns's functions (with_norms)
+      mra::DenseTensor<T, 1> ns_norms;
+      T* ns_norms_ptr = nullptr;
       if constexpr (!ToNS) {
         SparsityInfo sparsity(N, SparsityInfo::InitType::AllZero); // start with all zero, we'll set the non-zero ones as we go
         for (std::size_t i = 0; i < N; ++i) {
@@ -237,6 +250,12 @@ namespace detail {
         }
         ns.allocate(sparsity, K, ttg::scope::Allocate);
         ns.set_ns(true);
+        if (with_norms && !ns.empty()) {
+          /* host memory only: the kernel writes the norms there (see ReconstructBatchArg) */
+          ns_norms = mra::DenseTensor<T, 1>(N, ttg::scope::SyncIn);
+          ns_norms_ptr = ns_norms.buffer().host_ptr();
+          std::fill(ns_norms_ptr, ns_norms_ptr + N, T(0));
+        }
         // a child of the non-standard tree is a leaf for every function it is not internal for
         for (std::size_t i = 0; i < N; ++i) {
           for (std::size_t c = 0; c < mra::Key<NDIM>::num_children(); ++c) {
@@ -325,7 +344,7 @@ namespace detail {
         }(std::make_index_sequence<mra::Key<NDIM>::num_children()>{});
         b.add_arg(0, n_nonzero,
                   arg_t(key, node.coeffs().current_view(), from_parent.coeffs().current_view(), r_views,
-                        result.coeffs().current_view(), ns.coeffs().current_view(), n),
+                        result.coeffs().current_view(), ns.coeffs().current_view(), n, ns_norms_ptr),
                   [&](arg_t& a) {
                     tensor_field(a, std::get<1>(a), node.coeffs());
                     tensor_field(a, std::get<2>(a), from_parent.coeffs());
@@ -411,7 +430,7 @@ namespace detail {
         // launch (see submit_reconstruct_batch_leader).
         auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(key, node_view,
                                                                 from_parent_view, r_ptrs, result_view,
-                                                                r_arr, result, n_nonzero, ns_view, ns);
+                                                                r_arr, result, n_nonzero, ns_view, ns, ns_norms_ptr);
         // followers: the leader's batched launch already wrote our slice of r_arr/result.
         detail::submit_reconstruct_batch_leader<T, NDIM>(batch, *reconstruct_pool, K, accumulate_NS, hg_view, total_functions);
       } else
@@ -442,6 +461,7 @@ namespace detail {
       //std::cout << name << " " << key << " result " << result << std::endl;
       if constexpr (ToNS) {
         do_send.template operator()<1>(key, std::move(ns));
+        if (with_norms) do_send.template operator()<2>(key, std::move(ns_norms));
       } else {
         do_send.template operator()<1>(key, std::move(result));
       }
@@ -472,8 +492,8 @@ namespace detail {
 
     auto s = ttg::make_tt<Space>(std::move(do_reconstruct),
                                  ttg::edges(in, ttg::fuse(S, P)), // inputs
-                                 ttg::edges(S, out),              // outputs
-                                 name, {"input", "s/p"}, {"s", "output"});
+                                 ttg::edges(S, out, norms_edge),  // outputs
+                                 name, {"input", "s/p"}, {"s", "output", "norms"});
 
     if constexpr (!std::is_same_v<ProcMap, ttg::Void>) s->set_keymap(procmap);
     if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) s->set_devicemap(devicemap);
@@ -516,6 +536,9 @@ namespace detail {
   /**
    * Converts a compressed (standard form) tree into non-standard form in a single top-down
    * pass, producing the same tree as make_reconstruct followed by make_compress(is_ns = true).
+   * With norms (needs batching), the norm of each function of every node sent on `out` is sent
+   * at its key (an empty tensor with an empty node), computed by the kernel that forms the
+   * node: what make_convolution would otherwise compute in a task of its own (its norms_in).
    */
   template <typename T, mra::Dimension NDIM, typename FunctionSetT, typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
   auto make_nonstandard(
@@ -526,10 +549,11 @@ namespace detail {
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> out,
     const std::string& name = "nonstandard",
     ProcMap procmap = {},
-    DeviceMap devicemap = {})
+    DeviceMap devicemap = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>>> norms = std::nullopt)
   {
     return detail::make_reconstruct_impl<true>(fns, K, false, functiondata, std::move(in), std::move(out),
-                                               name, std::move(procmap), std::move(devicemap));
+                                               name, std::move(procmap), std::move(devicemap), std::move(norms));
   }
 } // namespace mra
 

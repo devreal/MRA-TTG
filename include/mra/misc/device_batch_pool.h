@@ -89,6 +89,45 @@ namespace mra::detail {
   };
 
   /**
+   * An NVTX range around a task body (domain "MRA-TTG tasks"), with the key's level as its
+   * payload. Pushed and popped on the calling thread: end() it before a device task suspends.
+   */
+  class TaskRange {
+  public:
+    TaskRange(const char* name, int level) {
+#if defined(MRA_ENABLE_CUDA)
+      static nvtxDomainHandle_t domain = nvtxDomainCreateA("MRA-TTG tasks");
+      domain_ = domain;
+      nvtxEventAttributes_t attr = {};
+      attr.version = NVTX_VERSION;
+      attr.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+      attr.messageType = NVTX_MESSAGE_TYPE_ASCII;
+      attr.message.ascii = name;
+      attr.payloadType = NVTX_PAYLOAD_TYPE_INT32;
+      attr.payload.iValue = level;
+      nvtxDomainRangePushEx(domain_, &attr);
+      open_ = true;
+#else
+      (void)name; (void)level;
+#endif
+    }
+    void end() {
+#if defined(MRA_ENABLE_CUDA)
+      if (open_) nvtxDomainRangePop(domain_);
+      open_ = false;
+#endif
+    }
+    ~TaskRange() { end(); }
+    TaskRange(const TaskRange&) = delete;
+    TaskRange& operator=(const TaskRange&) = delete;
+  private:
+#if defined(MRA_ENABLE_CUDA)
+    nvtxDomainHandle_t domain_;
+    bool open_ = false;
+#endif
+  };
+
+  /**
    * zone_malloc against the SAME per-GPU memory pool PaRSEC pre-reserves at
    * startup and that ttg::Buffer's own device-side allocation already draws
    * from (see ttg_parsec::Buffer::allocate_on in ttg/parsec/buffer.h) --
