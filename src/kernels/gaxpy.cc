@@ -33,6 +33,19 @@ namespace mra {
     double,
     size_type,
     ttg::device::Stream);
+  template void detail::launch_gaxpy_indexed_kernel_batched<
+      double,
+      3>(
+    detail::GaxpyBatchArg<double, 3>*,
+    size_type const*,
+    size_type,
+    size_type,
+    std::int32_t const*,
+    size_type,
+    double,
+    double,
+    size_type,
+    ttg::device::Stream);
 #endif // !MRA_ENABLE_HOST
 #endif // MRA_ENABLE_EXPLICIT_INSTANTIATION
 

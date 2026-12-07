@@ -1,7 +1,11 @@
 #ifndef MRA_KERNELS_GAXPY_H
 #define MRA_KERNELS_GAXPY_H
 
+#include <cstdint>
+#include <cstring>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "mra/misc/key.h"
 #include "mra/misc/maxk.h"
@@ -238,6 +242,140 @@ namespace mra {
       if (total_nonzero > 0) {
         launch_gaxpy_kernel_batched<T, NDIM>(slot.dev_args, slot.dev_offsets, static_cast<size_type>(nb),
                                              total_nonzero, scalarA, scalarB, K, stream);
+      }
+      pool.mark_submitted(slot, stream);
+    }
+
+    /**
+     * R_j = scalarA*A_{maps[j]} + scalarB*B_{maps[M+j]} for the non-zero functions j of each
+     * member's R (make_gaxpy_indexed); a negative index stands for a zero operand. The maps are
+     * the same for every member (one TT), staged once per launch.
+     */
+    template <typename T, Dimension NDIM>
+    LAUNCH_BOUNDS(MAX_THREADS_PER_BLOCK)
+    GLOBALSCOPE void gaxpy_indexed_kernel_batched(
+      GaxpyBatchArg<T, NDIM>* args,     // device ptr, size == num_members
+      const size_type* member_offsets,  // device ptr, size == num_members+1
+      size_type num_members,
+      size_type total_nonzero,
+      const std::int32_t* maps,         // device ptr, ia then ib, M entries each
+      size_type M,
+      const T scalarA,
+      const T scalarB)
+    {
+      SHARED size_type member;
+      SHARED size_type local_pos;
+      SHARED DenseTensorView<const T, NDIM> nodeA, nodeB;
+      SHARED DenseTensorView<T, NDIM> nodeR;
+      for (size_type pos = blockIdx.x; pos < total_nonzero; pos += gridDim.x) {
+        if (is_team_lead()) {
+          member = find_member_for_pos(member_offsets, num_members, pos, &local_pos);
+        }
+        SYNCTHREADS();
+        auto& arg = args[member];
+        size_type j = 0;
+#ifdef HAVE_DEVICE_ARCH
+        if (thread_id() < MRA_WARP_SIZE)
+#endif
+        {
+          j = find_nth_nonzero_warp(std::get<3>(arg), local_pos, std::get<2>(arg));
+        }
+        if (is_team_lead()) {
+          nodeR = std::get<2>(arg)(j);
+          const T* none = nullptr;
+          const std::int32_t ia = maps[j], ib = maps[M + j];
+          nodeA = (ia >= 0) ? std::as_const(std::get<0>(arg))(size_type(ia))
+                            : DenseTensorView<const T, NDIM>(none, nodeR.dims());
+          nodeB = (ib >= 0) ? std::as_const(std::get<1>(arg))(size_type(ib))
+                            : DenseTensorView<const T, NDIM>(none, nodeR.dims());
+        }
+        SYNCTHREADS();
+        gaxpy_kernel_impl<T, NDIM>(nodeA, nodeB, nodeR, scalarA, scalarB);
+        SYNCTHREADS(); // shared state is rewritten by the next position
+      }
+    }
+
+    /// launches gaxpy_indexed_kernel_batched (see submit_gaxpy_indexed_batch_leader)
+    template <typename T, Dimension NDIM>
+    void launch_gaxpy_indexed_kernel_batched(
+      GaxpyBatchArg<T, NDIM>* args,
+      const size_type* member_offsets,
+      size_type num_members,
+      size_type total_nonzero,
+      const std::int32_t* maps,
+      size_type M,
+      const T scalarA,
+      const T scalarB,
+      size_type K,
+      ttg::device::Stream stream)
+#if defined(MRA_HAVE_KERNEL_DEFINITIONS)
+    {
+      Dim3 thread_dims = max_thread_dims(2*K);
+      CALL_KERNEL((gaxpy_indexed_kernel_batched<T, NDIM>), total_nonzero, thread_dims, 0, stream,
+                  (args, member_offsets, num_members, total_nonzero, maps, M, scalarA, scalarB));
+      checkSubmit();
+    }
+#else
+    ;
+#endif // MRA_HAVE_KERNEL_DEFINITIONS
+
+    /**
+     * The batch leader of make_gaxpy_indexed: as submit_gaxpy_batch_leader, with the maps
+     * (ia then ib, M entries each, negative for none) staged once after the members'
+     * sparsity bytes, where the kernel reads them. Every member's output has M functions.
+     */
+    template <typename T, Dimension NDIM, typename BatchView>
+    void submit_gaxpy_indexed_batch_leader(
+      BatchView& batch,
+      GroupedBatchPoolRegistry<GaxpyBatchArg<T, NDIM>>& registry,
+      const T scalarA,
+      const T scalarB,
+      const std::vector<std::int32_t>& maps,
+      size_type K)
+    {
+      using arg_t = GaxpyBatchArg<T, NDIM>;
+      if (!batch.is_leader()) return;
+      BatchRange batch_range("gaxpy_indexed", batch.size());
+
+      const std::size_t nb = batch.size();
+      const size_type M = maps.size() / 2;
+      const auto device = ttg::device::current_device();
+      auto& pool = registry.get(device);
+      const std::size_t max_batch = registry.get_max_batch_size();
+      const std::size_t maps_bytes = maps.size() * sizeof(std::int32_t);
+      auto& slot = pool.acquire(max_batch, max_batch + 1, max_batch * M + maps_bytes + 8);
+      slot.args.clear();
+      slot.offsets.resize(nb + 1);
+      slot.offsets[0] = 0;
+      slot.extra_dsts.clear();
+      slot.extra_srcs.clear();
+      slot.extra_sizes.clear();
+
+      const std::size_t maps_off = (nb * M + 7) & ~std::size_t(7);
+      slot.sparsity.resize(maps_off + maps_bytes);
+      std::memcpy(&slot.sparsity[maps_off], maps.data(), maps_bytes);
+
+      for (std::size_t m = 0; m < nb; ++m) {
+        const size_type m_N = batch[m].template get<3>();
+        assert(m_N == M);
+        auto& m_out_tensor = batch[m].template get<4>();
+        const std::size_t off = m * M;
+        sparsity_to_bytes(m_out_tensor.sparsity(), reinterpret_cast<SparsityState*>(&slot.sparsity[off]), m_N);
+        slot.extra_dsts.push_back(const_cast<T*>(m_out_tensor.buffer().device_ptr_on(device)));
+        slot.extra_srcs.push_back(&slot.sparsity[off]);
+        slot.extra_sizes.push_back(m_N);
+        slot.args.emplace_back(batch[m].template get<0>(), batch[m].template get<1>(),
+                               batch[m].template get<2>(), m_N);
+        slot.offsets[m + 1] = slot.offsets[m] + batch[m].template get<5>();
+      }
+      const size_type total_nonzero = slot.offsets[nb];
+
+      auto stream = ttg::device::current_stream();
+      submit_grouped_copy<arg_t>(slot, nb, slot.offsets.size(), pool.device_id, stream);
+      if (total_nonzero > 0) {
+        const auto* dev_maps = reinterpret_cast<const std::int32_t*>(slot.dev_src + maps_off);
+        launch_gaxpy_indexed_kernel_batched<T, NDIM>(slot.dev_args, slot.dev_offsets, static_cast<size_type>(nb),
+                                                     total_nonzero, dev_maps, M, scalarA, scalarB, K, stream);
       }
       pool.mark_submitted(slot, stream);
     }

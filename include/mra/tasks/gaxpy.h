@@ -1,7 +1,12 @@
 #ifndef MRA_TASKS_GAXPY_H
 #define MRA_TASKS_GAXPY_H
 
+#include <algorithm>
 #include <any>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
 #include <ttg.h>
 #include "mra/misc/device_wait.h"
 #include "mra/kernels.h"
@@ -216,6 +221,225 @@ namespace mra{
 #endif // MRA_ENABLE_HOST
     return tt;
 }
+
+  /**
+   * The index maps of make_gaxpy_indexed: out_j = a A_{ia[j]} + b B_{ib[j]}, j < ia.size()
+   * (== ib.size()); a negative index leaves that term out.
+   */
+  struct GaxpyIndexMaps {
+    std::vector<std::int32_t> ia, ib;
+    size_type size() const { return ia.size(); }
+  };
+
+  /**
+   * make_gaxpy with operands taken from sets A and B by index (GaxpyIndexMaps):
+   *   out_j = scalarA * A_{ia[j]} + scalarB * B_{ib[j]},
+   * e.g., a selection of A added to B (ib the identity), or B placed into A (ia the
+   * identity, ib -1 outside the placed functions). The operands are read in place, without
+   * forming the selections. The sets and the result must each be in one group.
+   *
+   * The tree of out_j is the union of the trees of its terms. Where an operand continues
+   * only in functions that no output takes, the task of the key below takes its node without
+   * output: the other operand's balancing edge then carries a node without functions (a drain
+   * node) instead of an empty node, and the drain is passed on down that subtree. That needs
+   * one of the operands to have every function taken by some output (checked), so that the
+   * two cannot both continue where no output does.
+   *
+   * With forward, an operand node is passed on unchanged where its map is the identity, its
+   * scalar is 1 and the other operand has no node with children (see make_gaxpy).
+   */
+  template<typename T, mra::Dimension NDIM, typename FunctionSetA, typename FunctionSetB, typename FunctionSetOut,
+           typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
+  auto make_gaxpy_indexed(const T scalarA, const T scalarB,
+                          const std::shared_ptr<FunctionSetA>& fnsA,
+                          const std::shared_ptr<FunctionSetB>& fnsB,
+                          const std::shared_ptr<FunctionSetOut>& fnsOut,
+                          std::shared_ptr<const GaxpyIndexMaps> maps,
+                          const size_t K,
+                          ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> in1,
+                          ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> in2,
+                          ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> out,
+                          const char* name = "gaxpy_indexed",
+                          ProcMap procmap = {},
+                          DeviceMap devicemap = {},
+                          bool forward = true)
+  {
+    using node_type = mra::FunctionsCompressedNode<T, NDIM>;
+    const std::string sname(name);
+    if (fnsA->num_groups() != 1 || fnsB->num_groups() != 1 || fnsOut->num_groups() != 1) {
+      throw std::runtime_error(sname + ": the sets must be in one group");
+    }
+    const size_type NA = fnsA->num_functions(), NB = fnsB->num_functions(), M = fnsOut->num_functions();
+    if (!maps || maps->ia.size() != M || maps->ib.size() != M) {
+      throw std::runtime_error(sname + ": the index maps must have one entry per output function");
+    }
+    std::vector<char> usedA(NA, 0), usedB(NB, 0);
+    for (size_type j = 0; j < M; ++j) {
+      const std::int32_t ia = maps->ia[j], ib = maps->ib[j];
+      if (ia >= std::int32_t(NA) || ib >= std::int32_t(NB)) {
+        throw std::runtime_error(sname + ": an index map names a function that is not in its set");
+      }
+      if (ia >= 0) usedA[ia] = 1;
+      if (ib >= 0) usedB[ib] = 1;
+    }
+    const bool allA = std::all_of(usedA.begin(), usedA.end(), [](char u) { return u != 0; });
+    const bool allB = std::all_of(usedB.begin(), usedB.end(), [](char u) { return u != 0; });
+    if (!allA && !allB) {
+      throw std::runtime_error(sname + ": every function of one of the operands must be taken by an output");
+    }
+    auto identity = [M](const std::vector<std::int32_t>& m, size_type N) {
+      if (N != M) return false;
+      for (size_type j = 0; j < M; ++j) if (m[j] != std::int32_t(j)) return false;
+      return true;
+    };
+    const bool fwdA = forward && scalarA == T(1) && identity(maps->ia, NA);
+    const bool fwdB = forward && scalarB == T(1) && identity(maps->ib, NB);
+    /* ia then ib, as the kernel reads them */
+    auto dev_maps = std::make_shared<std::vector<std::int32_t>>(maps->ia);
+    dev_maps->insert(dev_maps->end(), maps->ib.begin(), maps->ib.end());
+
+    ttg::Edge<mra::Key<NDIM>, node_type> S1, S2; // to balance trees, and to drain
+
+    const std::size_t max_batch_size = mra::get_batch_size();
+#ifndef MRA_ENABLE_HOST
+    if (!mra::batching_enabled()) {
+      throw std::runtime_error(sname + ": needs batching (the index maps are staged with a batch)");
+    }
+    auto batch_pool = detail::shared_pool_registry<detail::GaxpyBatchArg<T, NDIM>>(max_batch_size);
+#else  // MRA_ENABLE_HOST
+    std::nullptr_t batch_pool = nullptr; // never used, only captured
+#endif // MRA_ENABLE_HOST
+
+    auto func = [K, scalarA, scalarB, batch_pool, maps, dev_maps, NA, NB, M, fwdA, fwdB](
+              const mra::Key<NDIM>& key, const node_type& t1, const node_type& t2) -> TASKTYPE {
+#ifndef MRA_ENABLE_HOST
+      auto sends = ttg::device::forward();
+      auto send_out = [&]<typename S>(S&& o){ sends.push_back(ttg::device::send<0>(key, std::forward<S>(o))); };
+      auto broadcast = [&]<std::size_t I>(std::vector<mra::Key<NDIM>>&& keys, node_type&& node) {
+        sends.push_back(ttg::device::broadcast<I>(std::move(keys), std::move(node)));
+      };
+#else
+      auto send_out = [&]<typename S>(S&& o){ ttg::send<0>(key, std::forward<S>(o)); };
+      auto broadcast = [&]<std::size_t I>(std::vector<mra::Key<NDIM>>&& keys, node_type&& node) {
+        ttg::broadcast<I>(std::move(keys), std::move(node));
+      };
+#endif
+      /* a drain node (no functions) on one side: no output continues below the parent; pass
+       * the drain on to the children where the other operand continues */
+      const bool drain1 = (t1.count() == 0), drain2 = (t2.count() == 0);
+      if (drain1 || drain2) {
+        const node_type& real = drain1 ? t2 : t1;
+        std::vector<mra::Key<NDIM>> to;
+        for (auto child : children(key)) {
+          if (!real.is_all_child_leaf(child)) to.push_back(child);
+        }
+        if (!to.empty()) {
+          if (drain1) broadcast.template operator()<1>(std::move(to), node_type(key));
+          else        broadcast.template operator()<2>(std::move(to), node_type(key));
+        }
+      } else {
+      auto leafA = [&](size_type j, int c) { const auto i = maps->ia[j]; return i < 0 || t1.is_child_leaf(i, c); };
+      auto leafB = [&](size_type j, int c) { const auto i = maps->ib[j]; return i < 0 || t2.is_child_leaf(i, c); };
+
+      const bool e1 = t1.empty(), e2 = t2.empty();
+      /* the outputs with a non-zero term */
+      std::vector<char> nonzero(M, 0);
+      size_type n_nonzero = 0;
+      if (!e1 || !e2) {
+        for (size_type j = 0; j < M; ++j) {
+          const auto ia = maps->ia[j], ib = maps->ib[j];
+          if ((!e1 && ia >= 0 && t1.is_nonzero(ia)) || (!e2 && ib >= 0 && t2.is_nonzero(ib))) {
+            nonzero[j] = 1;
+            ++n_nonzero;
+          }
+        }
+      }
+      if (n_nonzero == 0) {
+        /* no coefficients: an empty node (also where the inputs have only functions no
+         * output takes, or zero ones) */
+        node_type o(key, M);
+        for (size_type j = 0; j < M; ++j)
+          for (int c = 0; c < Key<NDIM>::num_children(); ++c) o.set_child_leaf(j, c, leafA(j, c) && leafB(j, c));
+        send_out(std::move(o));
+      } else if (fwdA && e2 && t2.is_all_child_leaf()) {
+        send_out(t1);
+      } else if (fwdB && e1 && t1.is_all_child_leaf()) {
+        send_out(t2);
+      } else {
+        SparsityInfo sparsity(M, SparsityInfo::InitType::AllZero);
+        for (size_type j = 0; j < M; ++j) if (nonzero[j]) sparsity.set_nonzero(j);
+        node_type o(key, sparsity, K, ttg::scope::Allocate);
+        for (size_type j = 0; j < M; ++j)
+          for (int c = 0; c < Key<NDIM>::num_children(); ++c) o.set_child_leaf(j, c, leafA(j, c) && leafB(j, c));
+
+#ifndef MRA_ENABLE_HOST
+        auto input = ttg::device::Input(o.coeffs().buffer());
+        if (!e1) input.add(t1.coeffs().buffer());
+        if (!e2) input.add(t2.coeffs().buffer());
+        co_await ttg::device::select(input);
+#endif
+        auto t1_view = t1.coeffs().current_view();
+        auto t2_view = t2.coeffs().current_view();
+        auto out_view = o.coeffs().current_view();
+#ifndef MRA_ENABLE_HOST
+        auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(t1_view, t2_view, out_view, M, o.coeffs(), n_nonzero);
+        detail::submit_gaxpy_indexed_batch_leader<T, NDIM>(batch, *batch_pool, scalarA, scalarB, *dev_maps, K);
+        /* as make_gaxpy: the members prepare their sends once the batch completed */
+        MRA_WAIT_FINAL();
+#else
+        for (size_type j = 0; j < M; ++j) {
+          if (!nonzero[j]) continue;
+          auto r = out_view(j);
+          const auto ia = maps->ia[j], ib = maps->ib[j];
+          const T* none = nullptr;
+          auto a = (ia >= 0) ? std::as_const(t1_view)(size_type(ia)) : DenseTensorView<const T, NDIM>(none, r.dims());
+          auto b = (ib >= 0) ? std::as_const(t2_view)(size_type(ib)) : DenseTensorView<const T, NDIM>(none, r.dims());
+          detail::gaxpy_kernel_impl<T, NDIM>(a, b, r, scalarA, scalarB);
+        }
+#endif
+        send_out(std::move(o));
+      }
+
+      /* the children: balance where one operand ends and an output continues; drain the
+       * operand that continues where no output does */
+      std::vector<mra::Key<NDIM>> empty1, empty2, drain_1, drain_2;
+      for (auto child : children(key)) {
+        const int c = child.childindex();
+        const bool cont1 = !t1.is_all_child_leaf(child), cont2 = !t2.is_all_child_leaf(child);
+        if (!cont1 && !cont2) continue;
+        bool live = false;
+        for (size_type j = 0; j < M && !live; ++j) live = !(leafA(j, c) && leafB(j, c));
+        if (live) {
+          if (!cont1) empty1.push_back(child);
+          if (!cont2) empty2.push_back(child);
+        } else {
+          assert(!(cont1 && cont2)); /* one operand has all its functions taken (checked) */
+          if (cont1) drain_2.push_back(child);
+          else       drain_1.push_back(child);
+        }
+      }
+      if (!empty1.empty()) broadcast.template operator()<1>(std::move(empty1), node_type(key, NA));
+      if (!empty2.empty()) broadcast.template operator()<2>(std::move(empty2), node_type(key, NB));
+      if (!drain_1.empty()) broadcast.template operator()<1>(std::move(drain_1), node_type(key));
+      if (!drain_2.empty()) broadcast.template operator()<2>(std::move(drain_2), node_type(key));
+      } // not drained
+#ifndef MRA_ENABLE_HOST
+      co_await std::move(sends);
+#endif
+    };
+
+    auto tt = ttg::make_tt<Space>(std::move(func),
+                                  ttg::edges(ttg::fuse(S1, in1), ttg::fuse(S2, in2)),
+                                  ttg::edges(out, S1, S2), name,
+                                  {"in1", "in2"},
+                                  {"out", "S1", "S2"});
+    if constexpr (!std::is_same_v<ProcMap, ttg::Void>) tt->set_keymap(procmap);
+    if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) tt->set_devicemap(devicemap);
+#ifndef MRA_ENABLE_HOST
+    tt->set_batch_matcher([](const mra::Key<NDIM>&, const mra::Key<NDIM>&) { return true; }, max_batch_size);
+#endif // MRA_ENABLE_HOST
+    return tt;
+  }
 
   template<typename T, mra::Dimension NDIM>
   auto make_gaxpy(ttg::Edge<mra::Key<NDIM>, mra::FunctionsReconstructedNode<T, NDIM>> in1,
