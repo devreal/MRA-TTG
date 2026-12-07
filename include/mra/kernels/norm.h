@@ -99,8 +99,12 @@ namespace mra {
       size_type                      // N: the node's functions
     >;
 
-    /// the functions a block of norm_kernel_batched handles at a time
+    /// the most functions a block of norm_kernel_batched handles at a time
     inline constexpr unsigned norm_batched_chunk = 64;
+    /// the fewest: one per warp of its 256 threads
+    inline constexpr unsigned norm_batched_min_chunk = 8;
+    /// the blocks launch_nonzero_norms aims for, so that a small batch still spreads over the SMs
+    inline constexpr unsigned norm_batched_target_blocks = 256;
 
     /* where a member's norms go: a pointer or a dense view of them */
     template <typename T>
@@ -151,8 +155,8 @@ namespace mra {
     /**
      * One warp per non-zero function of every member: the lanes sum the squares of the
      * function's coefficients and reduce them in the warp (Sqrt: the norm, else its square).
-     * A block handles norm_batched_chunk consecutive positions (see nonzero_positions_warp)
-     * and writes their norms together: with results through the batch slot they go to
+     * A block handles `chunk` (at most norm_batched_chunk) consecutive positions (see
+     * nonzero_positions_warp) and writes their norms together: with results through the batch slot they go to
      * mapped host memory, where a separate 8-byte store per function costs a PCIe
      * transaction each (~150 ns per function, whatever the kernel does otherwise), while
      * the norms of consecutive functions of a member are adjacent there.
@@ -163,7 +167,8 @@ namespace mra {
       Arg* args,                        // device ptr, size == num_members
       const size_type* member_offsets,  // device ptr, size == num_members+1, over non-zero functions
       size_type num_members,
-      size_type total)                  // the non-zero functions of all members
+      size_type total,                  // the non-zero functions of all members
+      size_type chunk)                  // positions per block, <= norm_batched_chunk
     {
 #ifdef HAVE_DEVICE_ARCH
       SHARED T sums[norm_batched_chunk];
@@ -173,9 +178,8 @@ namespace mra {
       const unsigned lane = thread_id() % MRA_WARP_SIZE;
       const size_type warps = block_size() / MRA_WARP_SIZE;
       const size_type warp = thread_id() / MRA_WARP_SIZE;
-      for (size_type base = blockIdx.x*size_type(norm_batched_chunk); base < total;
-           base += size_type(gridDim.x)*norm_batched_chunk) {
-        const size_type cnt = (total - base < norm_batched_chunk) ? total - base : size_type(norm_batched_chunk);
+      for (size_type base = blockIdx.x*chunk; base < total; base += size_type(gridDim.x)*chunk) {
+        const size_type cnt = (total - base < chunk) ? total - base : chunk;
         if (warp == 0) nonzero_positions_warp(args, member_offsets, num_members, base, cnt, members, fnids);
         SYNCTHREADS();
         /* uniform in the warp: every lane takes every branch below that the warp takes */
@@ -188,11 +192,16 @@ namespace mra {
           if (f.data() != nullptr) {
             const T* p = f.data();
             const size_type n = f.size();
-            for (size_type e = lane; e < n; e += MRA_WARP_SIZE) {
-              const auto a = std::abs(p[e]);
-              sum += a*a;
+            /* four independent sums, so that a lane has four loads in flight */
+            decltype(sum) s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            size_type e = lane;
+            for (; e + 3*MRA_WARP_SIZE < n; e += 4*MRA_WARP_SIZE) {
+              const auto a0 = std::abs(p[e]), a1 = std::abs(p[e + MRA_WARP_SIZE]),
+                         a2 = std::abs(p[e + 2*MRA_WARP_SIZE]), a3 = std::abs(p[e + 3*MRA_WARP_SIZE]);
+              s0 += a0*a0; s1 += a1*a1; s2 += a2*a2; s3 += a3*a3;
             }
-            sum = reduce_warp(sum, lane, MRA_WARP_SIZE);
+            for (; e < n; e += MRA_WARP_SIZE) { const auto a = std::abs(p[e]); s0 += a*a; }
+            sum = reduce_warp((s0 + s1) + (s2 + s3), lane, MRA_WARP_SIZE);
           }
           if (lane == 0) {
             sums[i] = Sqrt ? std::sqrt(sum) : sum;
@@ -217,11 +226,16 @@ namespace mra {
 #if defined(MRA_HAVE_KERNEL_DEFINITIONS)
     {
       if (total == 0) return;
-      /* 8 warps of 32 lanes (4 of 64), norm_batched_chunk functions per block */
+      /* 8 warps of 32 lanes (4 of 64); as many functions per block as spread the launch over
+       * about norm_batched_target_blocks blocks, between one per warp and norm_batched_chunk
+       * (a block's warps take its functions one after another) */
       constexpr unsigned threads = 256;
-      const size_type blocks = (total + norm_batched_chunk - 1) / norm_batched_chunk;
+      size_type chunk = (total + norm_batched_target_blocks - 1) / norm_batched_target_blocks;
+      chunk = (chunk < norm_batched_min_chunk) ? size_type(norm_batched_min_chunk)
+            : (chunk > norm_batched_chunk) ? size_type(norm_batched_chunk) : chunk;
+      const size_type blocks = (total + chunk - 1) / chunk;
       CALL_KERNEL((norm_kernel_batched<T, NDIM, Arg, Sqrt>), blocks, threads, 0, stream,
-                  (args, member_offsets, num_members, total));
+                  (args, member_offsets, num_members, total, chunk));
       checkSubmit();
     }
 #else
