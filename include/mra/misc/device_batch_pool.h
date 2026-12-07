@@ -673,6 +673,22 @@ namespace mra::detail {
     return reads_host;
   }
 
+  /**
+   * Grows a pinned byte buffer to at least n bytes, keeping its first `keep` bytes. Unlike
+   * std::vector::resize, which with a non-standard allocator moves the old elements one by one
+   * (all of them, not only the ones in use), this copies the kept bytes with one memcpy and does
+   * not initialize the new ones.
+   */
+  template <typename Alloc>
+  inline void grow_pinned_bytes(std::vector<unsigned char, Alloc>& buf, std::size_t n, std::size_t keep) {
+    if (buf.size() >= n) return;
+    std::vector<unsigned char, Alloc> grown;
+    grown.reserve(n);
+    grown.resize(n); // the allocator default-initializes: no zero-fill
+    if (keep > 0) std::memcpy(grown.data(), buf.data(), std::min(keep, buf.size()));
+    buf.swap(grown);
+  }
+
   template <typename Arg>
   struct GroupedBatchPool {
     struct slot_t {
@@ -694,10 +710,16 @@ namespace mra::detail {
         std::size_t m_size = 0;
       public:
         explicit staged_bytes_t(std::vector<unsigned char, DeviceAllocator<unsigned char>>& buf) : m_buf(buf) { }
-        void reserve(std::size_t n) { if (m_buf.size() < n) m_buf.resize(n); }
+        void reserve(std::size_t n) { grow_pinned_bytes(m_buf, n, m_size); }
         void resize(std::size_t n) {
-          if (m_buf.size() < n) m_buf.resize(n + n/4);
+          if (m_buf.size() < n) grow_pinned_bytes(m_buf, n + n/4, m_size);
           if (n > m_size) std::memset(m_buf.data() + m_size, 0, n - m_size);
+          m_size = n;
+        }
+        /* resize() without zero-filling the new bytes, for a caller that writes all of them
+         * (or leaves only bytes no one reads, such as alignment padding) */
+        void resize_for_overwrite(std::size_t n) {
+          if (m_buf.size() < n) grow_pinned_bytes(m_buf, n + n/4, m_size);
           m_size = n;
         }
         void clear() { m_size = 0; }
@@ -1183,7 +1205,7 @@ namespace mra::detail {
       throw std::runtime_error("submit_grouped_copy: source bytes exceed 32-bit descriptor offsets");
     }
 
-    if (slot.packed.size() < total) slot.packed.resize(total + total/4); // keeps the staged bytes
+    if (slot.packed.size() < total) grow_pinned_bytes(slot.packed, total + total/4, staged); // keeps the staged bytes
     // the stream's scratch only if the copy and the kernels reading it go to the submitting stream
     unsigned char* dev = nullptr;
     if (total > 0 && stream == ttg::device::detail::current_stream_ts) {

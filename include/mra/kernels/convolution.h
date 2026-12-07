@@ -1408,7 +1408,7 @@ namespace mra{
       size_type bytes = 0;
       for (std::size_t w = w0; w < w1; ++w) bytes += conv_screen_bytes(works[w]->screen);
       cslot.sparsity.clear();
-      cslot.sparsity.resize(bytes);
+      cslot.sparsity.resize_for_overwrite(bytes); // every screen is copied in; the padding is not read
       std::vector<size_type> at(w1 - w0);
       size_type offset = 0;
       for (std::size_t w = w0; w < w1; ++w) at[w - w0] = stage_conv_screen(cslot.sparsity, offset, works[w]->screen);

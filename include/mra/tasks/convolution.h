@@ -1968,6 +1968,12 @@ namespace mra {
          * slot (see submit_conv_chunk_works): resnorms is not needed on the device */
         const bool slot_results = detail::results_via_slot();
 
+        /* host work that grows with N, done here on the worker rather than after select(),
+         * where the task body runs on the device's manager thread */
+        std::vector<T> screen = screen_factors(fns, key, N);
+        std::vector<detail::SparsityState> out_sparsity(N);
+        detail::sparsity_to_bytes(out.coeffs().sparsity(), out_sparsity.data(), N);
+
         auto input = ttg::device::Input(out.coeffs().buffer());
         for (const auto* src : sources) input.add(src->coeffs().buffer());
         if (base_data) input.add(base->coeffs().buffer());
@@ -1989,7 +1995,7 @@ namespace mra {
         work.N = N;
         work.tol = truncate_tol(key, thresh, cell_min_width, truncate_mode);
         work.at = {true, level > 0};
-        work.screen = screen_factors(fns, key, N);
+        work.screen = std::move(screen);
         auto empty_node = mra::FunctionsCompressedNode<T, NDIM>();
         detail::rebind_view(work.empty_view, empty_node.coeffs().current_view());
         DenseTensor<T, 1> no_norms;
@@ -2002,17 +2008,19 @@ namespace mra {
           c.transr = {res[j].dims[0]->R.current_view(), res[j].dims[1]->R.current_view(), res[j].dims[2]->R.current_view()};
           c.transs = {res[j].dims[0]->S.current_view(), res[j].dims[1]->S.current_view(), res[j].dims[2]->S.current_view()};
           detail::rebind_view(c.opnorms, detail::batch_opnorms(res[j].norms->current_view(), fns->global_offset(key)));
-          SparsityInfo src_sparsity(N, SparsityInfo::InitType::AllZero);
-          for (size_type i = 0; i < N; ++i) {
-            if (src->sparsity().is_nonzero(i)) src_sparsity.set_nonzero(i);
+          c.n_nonzero = src->sparsity().count_nonzero();
+          if (!detail::conv_chunk_atomic()) {
+            /* only the scratch slots of the non-atomic launch need f's sparsity bytes */
+            SparsityInfo src_sparsity(N, SparsityInfo::InitType::AllZero);
+            for (size_type i = 0; i < N; ++i) {
+              if (src->sparsity().is_nonzero(i)) src_sparsity.set_nonzero(i);
+            }
+            c.sparsity.resize(N);
+            detail::sparsity_to_bytes(src_sparsity, c.sparsity.data(), N);
           }
-          c.n_nonzero = src_sparsity.count_nonzero();
-          c.sparsity.resize(N);
-          detail::sparsity_to_bytes(src_sparsity, c.sparsity.data(), N);
         }
         detail::rebind_view(work.out_view, out.coeffs().current_view());
-        work.out_sparsity.resize(N);
-        detail::sparsity_to_bytes(out.coeffs().sparsity(), work.out_sparsity.data(), N);
+        work.out_sparsity = std::move(out_sparsity);
         work.out_dev = const_cast<T*>(out.coeffs().buffer().device_ptr_on(device));
         work.out_nonzero = sparsity.count_nonzero();
         if (base_data) {
@@ -2143,6 +2151,10 @@ namespace mra {
          * slot (see submit_conv_sum_works): resnorms is not needed on the device */
         const bool slot_results = detail::results_via_slot();
 
+        /* N bytes, made here on the worker rather than on the manager after select() */
+        std::vector<detail::SparsityState> out_sparsity(N);
+        detail::sparsity_to_bytes(out.coeffs().sparsity(), out_sparsity.data(), N);
+
         auto input = ttg::device::Input(out.coeffs().buffer());
         if (!slot_results) input.add(resnorms.buffer());
         if (base_data) input.add(base->coeffs().buffer());
@@ -2155,8 +2167,7 @@ namespace mra {
         if (base_data) work.srcs.push_back(base->coeffs().current_view());
         for (const auto* p : parts) if (!p->empty()) work.srcs.push_back(p->coeffs().current_view());
         detail::rebind_view(work.out_view, out.coeffs().current_view());
-        work.out_sparsity.resize(N);
-        detail::sparsity_to_bytes(out.coeffs().sparsity(), work.out_sparsity.data(), N);
+        work.out_sparsity = std::move(out_sparsity);
         work.out_dev = const_cast<T*>(out.coeffs().buffer().device_ptr_on(device));
         work.out_nonzero = sparsity.count_nonzero();
         if (slot_results) {

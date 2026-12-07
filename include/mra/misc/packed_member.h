@@ -385,7 +385,7 @@ namespace mra::detail {
 
     /* the table of members, in the slot's pinned buffer */
     const std::size_t table_bytes = nb * sizeof(PackedMemberEntry);
-    if (slot.packed.size() < table_bytes) slot.packed.resize(table_bytes + table_bytes / 4);
+    if (slot.packed.size() < table_bytes) grow_pinned_bytes(slot.packed, table_bytes + table_bytes / 4, 0);
     auto* entries = reinterpret_cast<PackedMemberEntry*>(slot.packed.data());
     PackedBatch b{};
     std::size_t rec_off = 0;
