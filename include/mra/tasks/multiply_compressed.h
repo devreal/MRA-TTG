@@ -96,6 +96,24 @@ namespace mra {
      * key, for every child either its product node (no task there) or the scaling
      * coefficients for its task, and the work items of the kernel.
      */
+  } // namespace detail
+
+  /**
+   * The products of make_multiply_compressed taken by index: out_j = a_{ia[j]} * b_{ib[j]}
+   * for j < ia.size() (== ib.size()), from sets a and b of any sizes, instead of a and b
+   * holding the factors of each product (out_j = a_j * b_j). The factors are read in place:
+   * no selection of the sets is formed, and each function of a is passed down once per node,
+   * however many products use it. The second factor is passed down per product (as for
+   * out_j = a_0 * b_j), which keeps the end of each product's tree with it: a function of b
+   * shared by a product that ended and one that continues would otherwise continue both.
+   */
+  struct MultiplyIndexMaps {
+    std::vector<size_type> ia, ib;
+    size_type size() const { return ia.size(); }
+  };
+
+  namespace detail {
+
     template <Dimension NDIM>
     struct MulCompressedLayout {
       static constexpr size_type num_children = Key<NDIM>::num_children();
@@ -129,11 +147,14 @@ namespace mra {
 
     /**
      * s_status(m) is, for functions [0, NA) of the first factor and (unless b_node is
-     * null, a square) [NA, NA+N) of the second, the status of the function in its own
-     * tree at the key: Inner where it has children, Leaf where its tree ended here or
-     * above, Invalid where it is not needed. The scaling coefficients passed down to
-     * the key (s_in of the kernel) are laid out the same way. NA is 1 (one function
-     * times N) or N (elementwise).
+     * null, a square) [NA, NA+N) of the second factor of each product, the status of the
+     * function in its own tree at the key: Inner where it has children, Leaf where its
+     * tree ended here or above, Invalid where it is not needed. The scaling coefficients
+     * passed down to the key (s_in of the kernel) are laid out the same way. Without maps,
+     * NA is 1 (one function times N) or N (elementwise); with maps, product j is
+     * a_{maps->ia[j]} * b_{maps->ib[j]} (see MultiplyIndexMaps), b has NB functions, and
+     * every node of the factors is taken by a task, as with screening (their trees hold
+     * functions no product uses).
      *
      * With screening (MultiplyScreening), the product of function j ends at the key where
      * screened[j] is set (empty: none), as madness::FunctionImpl::mulXXveca multiplies the
@@ -152,21 +173,28 @@ namespace mra {
       const FunctionsCompressedNode<T, NDIM>* b_node,
       StatusFn&& s_status,
       bool screening = false,
-      const std::vector<char>& screened = {})
+      const std::vector<char>& screened = {},
+      const MultiplyIndexMaps* maps = nullptr,
+      size_type NB = 0)
     {
       constexpr size_type num_children = Key<NDIM>::num_children();
       const bool square = (b_node == nullptr);
       MulCompressedLayout<NDIM> plan;
+      /* with maps, every node of the factors gets a task, as with screening */
+      const bool walk_all = screening || maps != nullptr;
+      if (maps == nullptr) NB = N;
 
-      auto ia_of = [&](size_type j) { return (NA == 1) ? size_type(0) : j; };
+      auto ia_of = [&](size_type j) { return maps ? maps->ia[j] : (NA == 1) ? size_type(0) : j; };
+      auto ib_of = [&](size_type j) { return maps ? maps->ib[j] : j; };
       auto a_status = [&](size_type i) { return s_status(i); };
+      /* of the second factor of product j */
       auto b_status = [&](size_type j) { return square ? s_status(j) : s_status(NA + j); };
       /* a function continues below child c if it has children here and the node says so */
       auto a_inner_at = [&](size_type i, size_type c) {
         return a_status(i) == LeafStatus::Inner && !a_node.is_child_leaf(i, c);
       };
       auto b_inner_at = [&](size_type j, size_type c) {
-        return square ? a_inner_at(j, c) : (b_status(j) == LeafStatus::Inner && !b_node->is_child_leaf(j, c));
+        return square ? a_inner_at(j, c) : (b_status(j) == LeafStatus::Inner && !b_node->is_child_leaf(ib_of(j), c));
       };
 
       /* status of the product here: Inner where either factor continues */
@@ -190,13 +218,14 @@ namespace mra {
       plan.result.sparsity = std::move(result_sparsity);
       plan.result.status = status;
 
-      if (screening) {
+      if (walk_all) {
         /* the nodes of the factors at the children, from their trees: products that end
-         * here by screening leave nodes below that a task must take */
+         * here by screening (or functions no product uses) leave nodes below that a task
+         * must take */
         for (size_type c = 0; c < num_children; ++c) {
           for (size_type i = 0; i < NA && !plan.a_node_at[c]; ++i) plan.a_node_at[c] = !a_node.is_child_leaf(i, c);
           if (!square) {
-            for (size_type j = 0; j < N && !plan.b_node_at[c]; ++j) plan.b_node_at[c] = !b_node->is_child_leaf(j, c);
+            for (size_type i = 0; i < NB && !plan.b_node_at[c]; ++i) plan.b_node_at[c] = !b_node->is_child_leaf(i, c);
           }
           plan.task[c] = plan.a_node_at[c] || plan.b_node_at[c];
           plan.drain[c] = plan.task[c] && !any_inner;
@@ -206,7 +235,7 @@ namespace mra {
       if (any_inner) {
         /* a factor sends a compressed node to a child iff some function continues there,
          * which also makes it a node of the product with a task */
-        for (size_type c = 0; c < num_children && !screening; ++c) {
+        for (size_type c = 0; c < num_children && !walk_all; ++c) {
           for (size_type i = 0; i < NA && !plan.a_node_at[c]; ++i) plan.a_node_at[c] = a_inner_at(i, c);
           if (!square) {
             for (size_type j = 0; j < N && !plan.b_node_at[c]; ++j) plan.b_node_at[c] = b_inner_at(j, c);
@@ -252,10 +281,11 @@ namespace mra {
       std::vector<char> a_written(NA, 0);
       for (size_type j = 0; j < N; ++j) {
         if (status[j] == LeafStatus::Invalid) continue;
-        const size_type ia = ia_of(j);
+        const size_type ia = ia_of(j), ib = ib_of(j);
         MulCompressedWork<NDIM> w{};
         w.j = j;
         w.ia = ia;
+        w.ib = ib;
         if (status[j] == LeafStatus::Leaf) {
           w.type = 0;
         } else {
@@ -296,14 +326,16 @@ namespace mra {
       const FunctionsCompressedNode<T, NDIM>* b_node,
       const FunctionsReconstructedNode<T, NDIM>& s_in,
       bool screening = false,
-      const std::vector<char>& screened = {})
+      const std::vector<char>& screened = {},
+      const MultiplyIndexMaps* maps = nullptr,
+      size_type NB = 0)
     {
       auto layout = plan_multiply_compressed_layout<T, NDIM>(NA, N, a_node, b_node,
                                                              [&](size_type m) { return s_in.leaf_status(m); },
-                                                             screening, screened);
+                                                             screening, screened, maps, NB);
       MulCompressedPlan<T, NDIM> plan;
       /* a task that only drains has no product node (no function of the product is here) */
-      plan.has_result = !screening
+      plan.has_result = !(screening || maps)
                         || std::any_of(layout.result.status.begin(), layout.result.status.end(),
                                        [](LeafStatus st) { return st != LeafStatus::Invalid; });
       if (plan.has_result) plan.result = make_multiply_compressed_node<T, NDIM>(key, layout.result, K);
@@ -1081,39 +1113,45 @@ namespace mra {
   }
 
   /**
-   * Product of two sets of functions in compressed form, out_j = a_ia * b_j, with
-   * ia = j (a and b have the same number of functions) or ia = 0 (a is a single
-   * function, cf. madness::mul(world, a, v)). The output is the product in
-   * reconstructed form; see the comment at the top of this file.
-   *
-   * With screening, the norm trees of the factors (make_norm_tree) are computed here, unless
-   * given on dnorm_a or dnorm_b: then they must carry the norm tree of that factor at every key
-   * of its tree and nowhere else, as make_norm_tree_select sends it for a selection of a set
-   * whose norm tree is computed once for several multiplies.
+   * Products of functions of two sets in compressed form, one level per task (see
+   * make_multiply_compressed): out_j = a_{ia(j)} * b_{ib(j)} for the functions j of fnsOut,
+   * where, without maps, fnsOut is fnsB, ib(j) = j and ia(j) = j or 0 (a single function),
+   * and with maps, ia and ib are maps->ia and maps->ib (MultiplyIndexMaps; one group only).
+   * With a gate, the products start once a value arrived on it at the root (e.g., a matrix
+   * decided from a reduction): until then the nodes of the factors wait in the graph.
    */
-  template <typename T, Dimension NDIM, typename FunctionSetA, typename FunctionSetB,
+  template <typename T, Dimension NDIM, typename FunctionSetA, typename FunctionSetB, typename FunctionSetOut,
             typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
-  auto make_multiply_compressed(
+  auto make_multiply_compressed_indexed(
     const ttg::Buffer<mra::Domain<NDIM>>& db,
     const std::shared_ptr<FunctionSetA>& fnsA,
     const std::shared_ptr<FunctionSetB>& fnsB,
+    const std::shared_ptr<FunctionSetOut>& fnsOut,
     const mra::FunctionData<T, NDIM>& functiondata,
     const size_type K,
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> a,
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> b,
     ttg::Edge<mra::Key<NDIM>, mra::FunctionsReconstructedNode<T, NDIM>> out,
+    std::shared_ptr<const MultiplyIndexMaps> maps,
     const std::string& name = "multiply_compressed",
     ProcMap procmap = {},
     DeviceMap devicemap = {},
     const MultiplyScreening<T>& screening = {},
     std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_a = {},
-    std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_b = {})
+    std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_b = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 2>>> gate = {})
   {
-    if constexpr (NDIM == 3) {
-      /* screening is implemented for single-level tasks only */
-      if (get_multiply_compressed_levels() == 2 && !screening.enabled()) {
-        return make_multiply_compressed_2level<T, NDIM>(db, fnsA, fnsB, functiondata, K, a, b, out, name,
-                                                        procmap, devicemap);
+    if (maps) {
+      if (maps->ia.size() != maps->ib.size() || maps->size() != fnsOut->num_functions()) {
+        throw std::runtime_error(name + ": the index maps must have one entry per output function");
+      }
+      if (fnsA->num_groups() != 1 || fnsB->num_groups() != 1 || fnsOut->num_groups() != 1) {
+        throw std::runtime_error(name + ": index maps need the sets in one group");
+      }
+      for (size_type j = 0; j < maps->size(); ++j) {
+        if (maps->ia[j] >= fnsA->num_functions() || maps->ib[j] >= fnsB->num_functions()) {
+          throw std::runtime_error(name + ": an index map names a function that is not in its set");
+        }
       }
     }
     using cnode_type = mra::FunctionsCompressedNode<T, NDIM>;
@@ -1153,7 +1191,7 @@ namespace mra {
      * operator data is the same for every node, so any two tasks may be batched */
     const std::size_t max_batch_size = mra::get_batch_size();
     const bool enable_batching = mra::batching_enabled();
-    const size_type max_functions = fnsA->num_functions() + fnsB->num_functions();
+    const size_type max_functions = fnsA->num_functions() + fnsOut->num_functions();
 #ifndef MRA_ENABLE_HOST
     std::shared_ptr<detail::GroupedBatchPoolRegistry<detail::MulCompressedBatchArg<T, NDIM>>> batch_pool;
     if (enable_batching) {
@@ -1163,15 +1201,16 @@ namespace mra {
     std::nullptr_t batch_pool = nullptr; // never used, only captured
 #endif // MRA_ENABLE_HOST
 
-    auto check_sizes = [name](size_type NA, size_type N) {
-      if (NA != N && NA != 1) {
+    const bool mapped = (maps != nullptr);
+    auto check_sizes = [name, mapped](size_type NA, size_type N) {
+      if (!mapped && NA != N && NA != 1) {
         throw std::runtime_error(name + ": the first factor must have one function or as many as the second");
       }
     };
 
-    auto primer_fn = [fnsA, fnsB, check_sizes, screen](const mra::Key<NDIM>& key, const cnode_type&) -> TASKTYPE {
+    auto primer_fn = [fnsA, fnsB, fnsOut, check_sizes, screen](const mra::Key<NDIM>& key, const cnode_type&) -> TASKTYPE {
       if (key.level() == 0) {
-        const size_type NA = fnsA->num_functions(key), N = fnsB->num_functions(key);
+        const size_type NA = fnsA->num_functions(key), N = fnsOut->num_functions(key);
         check_sizes(NA, N);
 #ifndef MRA_ENABLE_HOST
         auto sends = ttg::device::forward(
@@ -1184,19 +1223,23 @@ namespace mra {
 #endif // MRA_ENABLE_HOST
       }
     };
-    auto primer_tt = ttg::make_tt<Space>(std::move(primer_fn), ttg::edges(a), ttg::edges(primer_e, primer_mask_e),
+    /* with a gate, the scaling coefficients at the root wait for it in the gate task */
+    ttg::Edge<mra::Key<NDIM>, node_type> primer_out_e = gate ? ttg::Edge<mra::Key<NDIM>, node_type>(name + "-primer_gated")
+                                                             : primer_e;
+    auto primer_tt = ttg::make_tt<Space>(std::move(primer_fn), ttg::edges(a), ttg::edges(primer_out_e, primer_mask_e),
                                          name + "-primer");
 
-    auto multiply_fn = [&db, &functiondata, fnsA, fnsB, K, name, check_sizes,
-                        enable_batching, batch_pool, max_functions, screen](
+    auto multiply_fn = [&db, &functiondata, fnsA, fnsB, fnsOut, K, name, check_sizes,
+                        enable_batching, batch_pool, max_functions, screen, maps](
                           const mra::Key<NDIM>& key, const cnode_type& anode, const cnode_type& bnode,
                           const node_type& s_in, const mask_type& screened) -> TASKTYPE {
-      const size_type NA = fnsA->num_functions(key), N = fnsB->num_functions(key);
+      const size_type NA = fnsA->num_functions(key), NB = fnsB->num_functions(key), N = fnsOut->num_functions(key);
       check_sizes(NA, N);
       if (anode.is_ns() || bnode.is_ns()) {
         throw std::runtime_error(name + ": inputs must be in standard compressed form");
       }
-      auto plan = detail::plan_multiply_compressed<T, NDIM>(key, K, NA, N, anode, &bnode, s_in, screen, screened);
+      auto plan = detail::plan_multiply_compressed<T, NDIM>(key, K, NA, N, anode, &bnode, s_in, screen, screened,
+                                                            maps.get(), NB);
       const size_type n_items = plan.work.size();
 
       /* scratch and work items must outlive the kernel: destroying a buffer releases its
@@ -1384,12 +1427,13 @@ namespace mra {
        * coefficients passed down, computed here on the device, and the subtree norms of the
        * factors, and forwards the scaling coefficients with that mask to the task at the key.
        */
-      auto screen_fn = [fnsA, fnsB, K, screening, enable_batching, norm_pool](
+      auto screen_fn = [fnsA, fnsB, fnsOut, K, screening, enable_batching, norm_pool, maps](
                          const mra::Key<NDIM>& key, const node_type& s_in, const normsq_type& dn_a,
                          const normsq_type& dn_b) -> TASKTYPE {
-        const size_type NA = fnsA->num_functions(key), N = fnsB->num_functions(key);
+        const size_type NA = fnsA->num_functions(key), N = fnsOut->num_functions(key);
         const size_type M = NA + N;
-        auto ia_of = [&](size_type j) { return (NA == 1) ? size_type(0) : j; };
+        auto ia_of = [&](size_type j) { return maps ? maps->ia[j] : (NA == 1) ? size_type(0) : j; };
+        auto ib_of = [&](size_type j) { return maps ? maps->ib[j] : j; };
         /* the products that would continue below the key: those screening can end here */
         auto continues = [&](size_type j) {
           const LeafStatus sa = s_in.leaf_status(ia_of(j)), sb = s_in.leaf_status(NA + j);
@@ -1447,10 +1491,10 @@ namespace mra {
           screened.assign(N, 0);
           for (size_type j = 0; j < N; ++j) {
             if (!continues(j)) continue;
-            const size_type ia = ia_of(j);
+            const size_type ia = ia_of(j), ib = ib_of(j);
             /* ||d f|| is zero where f's tree ended (it is a leaf here) */
             const T ad = (s_in.leaf_status(ia) == LeafStatus::Inner && !dn_a.empty()) ? std::sqrt(dn_a[ia]) : T(0);
-            const T bd = (s_in.leaf_status(NA + j) == LeafStatus::Inner && !dn_b.empty()) ? std::sqrt(dn_b[j]) : T(0);
+            const T bd = (s_in.leaf_status(NA + j) == LeafStatus::Inner && !dn_b.empty()) ? std::sqrt(dn_b[ib]) : T(0);
             const T an = std::sqrt(s2[ia] + ad*ad), bn = std::sqrt(s2[NA + j] + bd*bd);
             if (bn*ad + an*bd + ad*bd <= tol) screened[j] = 1;
           }
@@ -1506,12 +1550,63 @@ namespace mra {
     }
 #endif // MRA_ENABLE_HOST
 
+    if (gate) {
+      /* the scaling coefficients at the root (no buffer) go on once the gate opened */
+      auto gate_fn = [](const mra::Key<NDIM>& key, node_type&& s, const mra::DenseTensor<T, 2>&) {
+        ttg::send<0>(key, std::move(s));
+      };
+      auto gate_tt = ttg::make_tt(std::move(gate_fn), ttg::edges(primer_out_e, *gate), ttg::edges(primer_e),
+                                  name + "-gate", {"s", "gate"}, {"s"});
+      if constexpr (!std::is_same_v<ProcMap, ttg::Void>) gate_tt->set_keymap(procmap);
+      ops.push_back(std::move(gate_tt));
+    }
+
     auto ins = std::make_tuple(multiply_tt->template in<0>(), multiply_tt->template in<1>());
     auto outs = std::make_tuple(multiply_tt->template out<OUT>());
     ops.push_back(std::move(primer_tt));
     ops.push_back(std::move(multiply_tt));
     ops.push_back(std::move(balance_tt));
     return make_ttg(std::move(ops), ins, outs, name);
+  }
+
+  /**
+   * Product of two sets of functions in compressed form, out_j = a_ia * b_j, with
+   * ia = j (a and b have the same number of functions) or ia = 0 (a is a single
+   * function, cf. madness::mul(world, a, v)). The output is the product in
+   * reconstructed form; see the comment at the top of this file.
+   *
+   * With screening, the norm trees of the factors (make_norm_tree) are computed here, unless
+   * given on dnorm_a or dnorm_b: then they must carry the norm tree of that factor at every key
+   * of its tree and nowhere else, as make_norm_tree_select sends it for a selection of a set
+   * whose norm tree is computed once for several multiplies.
+   */
+  template <typename T, Dimension NDIM, typename FunctionSetA, typename FunctionSetB,
+            typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
+  auto make_multiply_compressed(
+    const ttg::Buffer<mra::Domain<NDIM>>& db,
+    const std::shared_ptr<FunctionSetA>& fnsA,
+    const std::shared_ptr<FunctionSetB>& fnsB,
+    const mra::FunctionData<T, NDIM>& functiondata,
+    const size_type K,
+    ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> a,
+    ttg::Edge<mra::Key<NDIM>, mra::FunctionsCompressedNode<T, NDIM>> b,
+    ttg::Edge<mra::Key<NDIM>, mra::FunctionsReconstructedNode<T, NDIM>> out,
+    const std::string& name = "multiply_compressed",
+    ProcMap procmap = {},
+    DeviceMap devicemap = {},
+    const MultiplyScreening<T>& screening = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_a = {},
+    std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> dnorm_b = {})
+  {
+    if constexpr (NDIM == 3) {
+      /* screening is implemented for single-level tasks only */
+      if (get_multiply_compressed_levels() == 2 && !screening.enabled()) {
+        return make_multiply_compressed_2level<T, NDIM>(db, fnsA, fnsB, functiondata, K, a, b, out, name,
+                                                        procmap, devicemap);
+      }
+    }
+    return make_multiply_compressed_indexed<T, NDIM>(db, fnsA, fnsB, fnsB, functiondata, K, a, b, out, nullptr, name,
+                                                     procmap, devicemap, screening, dnorm_a, dnorm_b);
   }
 
   /**

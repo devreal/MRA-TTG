@@ -48,11 +48,12 @@ namespace mra {
      */
     template <Dimension NDIM>
     struct MulCompressedWork {
-      size_type j;        // output function, and function of the second factor
-      size_type ia;       // function of the first factor (j, or 0 when it is broadcast)
+      size_type j;        // output function
+      size_type ia;       // function of the first factor (j, 0 when it is broadcast, or mapped)
+      size_type ib;       // function of the second factor (j, or mapped); its s_in entry is NA+j
       std::uint8_t type;
       std::uint8_t a_inner; // the first factor has wavelet coefficients for ia at the node
-      std::uint8_t b_inner; // likewise the second factor for j
+      std::uint8_t b_inner; // likewise the second factor for ib
       std::uint8_t write_a; // this item passes the first factor down (one item per function ia)
       std::array<std::uint8_t, Key<NDIM>::num_children()> child;
     };
@@ -210,7 +211,8 @@ namespace mra {
      * Work item `pos` at node `key`, executed by one block.
      *
      * s_in holds the scaling coefficients passed down by the parent: functions
-     * [0, NA) of the first factor, then (unless square) [NA, NA+N) of the second.
+     * [0, NA) of the first factor, then (unless square) [NA, NA+N) of the second, per product
+     * (a work item reads factor a_ia and b_ib, see MulCompressedWork).
      * out_arr[c] is, for each child c, either the product node of c (a child without
      * a task, indexed by j) or the scaling coefficients passed to the task of c (laid
      * out as s_in). result is the product node of `key`.
@@ -273,7 +275,7 @@ namespace mra {
         else if (lead)  da = DenseTensorView<const T, NDIM>(nullptr, 2*K, 2*K, 2*K);
         { auto v = view_at_warp(s_in, wl.ia); if (lead) sa_in = std::move(v); }
         if (!square) {
-          if (wl.b_inner) { auto v = view_at_warp(b_node, wl.j); if (lead) db = std::move(v); }
+          if (wl.b_inner) { auto v = view_at_warp(b_node, wl.ib); if (lead) db = std::move(v); }
           else if (lead)  db = DenseTensorView<const T, NDIM>(nullptr, 2*K, 2*K, 2*K);
           { auto v = view_at_warp(s_in, NA + wl.j); if (lead) sb_in = std::move(v); }
         }
