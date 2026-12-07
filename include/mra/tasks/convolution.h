@@ -809,10 +809,10 @@ namespace mra {
           if (enable_conv_batching) {
             // simple_norm has no operator data at all, so batching here is
             // unrestricted -- see mra/kernels/simple_norm.h's
-            // batching-support comment. No upfront nonzero detection either:
-            // the leader launches N blocks per member, same as the
-            // unbatched path just below.
-            auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, result_view, N);
+            // batching-support comment. The launch covers the node's
+            // non-zero functions only.
+            const size_type n_nonzero = in_node.coeffs().sparsity().count_nonzero();
+            auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, result_view, N, n_nonzero);
             detail::submit_simple_norm_batch_leader<T, NDIM>(batch, *simple_norm_pool);
           } else
 #endif // MRA_ENABLE_HOST

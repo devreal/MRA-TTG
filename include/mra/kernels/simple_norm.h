@@ -7,6 +7,7 @@
 #include "mra/misc/types.h"
 #include "mra/misc/key.h"
 #include "mra/misc/device_batch_pool.h"
+#include "mra/kernels/norm.h"
 #include "mra/ops/functions.h"
 #include "mra/tensor/tensorview.h"
 
@@ -82,12 +83,11 @@ namespace mra {
    * simple_norm has no shared operator data at all -- every per-member
    * argument is just its own node/result views and its own function count N.
    * Batching is therefore fully unrestricted (any two members may batch,
-   * regardless of level or position). And, as with the unbatched kernel
-   * above, there is no upfront nonzero detection: this simply spawns one
-   * thread-block per function (0..N-1) for every member and lets
-   * simple_norm_process_one skip zero functions itself -- the combined
-   * launch is flattened over the SUM of each member's own N, not a nonzero
-   * count.
+   * regardless of level or position). The combined launch is norm.h's
+   * norm_kernel_batched (taking square roots), over the non-zero functions of
+   * the members only: each member passes its node's count of them
+   * (coop(node_view, result_view, N, n_nonzero)), and the norms of the zero
+   * functions are zeroed before the launch.
    */
   namespace detail {
 
@@ -105,37 +105,6 @@ namespace mra {
       static constexpr std::size_t result_norms = 1;
       static constexpr std::size_t n            = 2;
     };
-
-    /**
-     * One combined launch covering every function (0..N-1, not just non-zero
-     * ones) across all members of the batch, flattened into a single 1D grid
-     * of size total_blocks (the sum, across members, of each member's own
-     * N). member_offsets (size num_members+1) names, for a given global grid
-     * position, which member a block belongs to and that member's own local
-     * position (find_member_for_pos) -- see compress_kernel_batched in
-     * mra/kernels/compress.h for the fuller version of this comment.
-     */
-    template <typename T, Dimension NDIM>
-    LAUNCH_BOUNDS(MAX_THREADS_PER_BLOCK)
-    GLOBALSCOPE void simple_norm_kernel_batched(
-      SimpleNormBatchArg<T, NDIM>* args,  // device ptr, size == num_members
-      const size_type* member_offsets,    // device ptr, size == num_members+1
-      size_type num_members,
-      size_type total_blocks)
-    {
-      using idx = SimpleNormBatchArgIdx;
-      SHARED size_type member;
-      SHARED size_type local_pos;
-
-      for (size_type pos = blockIdx.x; pos < total_blocks; pos += gridDim.x) {
-        if (is_team_lead()) {
-          member = find_member_for_pos(member_offsets, num_members, pos, &local_pos);
-        }
-        SYNCTHREADS();
-        auto& arg = args[member];
-        simple_norm_process_one<T, NDIM>(std::get<idx::node>(arg), std::get<idx::result_norms>(arg), local_pos);
-      }
-    }
 
   } // namespace detail
 
@@ -161,9 +130,9 @@ namespace mra {
     // node's sparsity already lives on the device from whatever produced it.
     detail::submit_grouped_copy<arg_t>(slot, num_members, slot.offsets.size(), pool.device_id, stream);
 
-    CALL_KERNEL((detail::simple_norm_kernel_batched<T, NDIM>), total_blocks, MAX_THREADS_PER_BLOCK, 0, stream,
-                (slot.dev_args, slot.dev_offsets, num_members, total_blocks));
-    checkSubmit();
+    /* the norms (square roots) of the members' non-zero functions, see norm_kernel_batched */
+    detail::launch_nonzero_norms<T, NDIM, arg_t, true>(slot.dev_args, slot.dev_offsets, num_members,
+                                                       total_blocks, stream);
 
     pool.mark_submitted(slot, stream);
   }
@@ -212,15 +181,22 @@ namespace mra {
         auto& m_node         = batch[m].template get<0>();
         auto& m_result_norms = batch[m].template get<1>();
         const size_type m_N  = batch[m].template get<2>();
+        const size_type m_nz = batch[m].template get<3>();
 
         if (slot_results) {
           std::remove_reference_t<decltype(m_result_norms)> slot_norms(
-            pool.template add_result<T>(slot, m_result_norms.data(), m_N, true), m_N);
+            pool.template add_result<T>(slot, m_result_norms.data(), m_N, true), m_N); // zeroed here
           slot.args.emplace_back(m_node, slot_norms, m_N);
         } else {
+          /* the kernel writes only the non-zero functions: the grouped copy zeroes the rest */
+          if (m_N > 0) {
+            slot.extra_dsts.push_back(m_result_norms.data());
+            slot.extra_srcs.push_back(nullptr);
+            slot.extra_sizes.push_back(m_N * sizeof(T));
+          }
           slot.args.emplace_back(m_node, m_result_norms, m_N);
         }
-        slot.offsets[m + 1] = slot.offsets[m] + m_N;
+        slot.offsets[m + 1] = slot.offsets[m] + m_nz;
       }
       const size_type total_blocks = slot.offsets[nb];
       submit_simple_norm_kernel_batched<T, NDIM>(pool, slot, total_blocks, ttg::device::current_stream());

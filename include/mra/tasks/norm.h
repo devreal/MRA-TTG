@@ -70,7 +70,7 @@ namespace mra{
           co_await ttg::device::select(in.coeffs().buffer(), fnnorms.buffer());
           auto node_view = in.coeffs().current_view();
           T* norm_result_ptr = norms.data();
-          auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N);
+          auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N, n_nonzero);
           detail::submit_norm_batch_leader<T, NDIM>(batch, *batch_pool, K, name.c_str());
           fnnorms.compute();
 #if defined(MRA_CHECK_NORMS)
@@ -93,7 +93,7 @@ namespace mra{
 #ifndef MRA_ENABLE_HOST
           if (enable_batching) {
             T* norm_result_ptr = norm_result_view.data();
-            auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N);
+            auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(node_view, norm_result_ptr, N, n_nonzero);
             detail::submit_norm_batch_leader<T, NDIM>(batch, *batch_pool, K, name.c_str());
           } else
 #endif // MRA_ENABLE_HOST
