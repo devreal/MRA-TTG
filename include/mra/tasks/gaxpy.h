@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <any>
+#include <optional>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -247,6 +248,12 @@ namespace mra{
    *
    * With forward, an operand node is passed on unchanged where its map is the identity, its
    * scalar is 1 and the other operand has no node with children (see make_gaxpy).
+   *
+   * With normsq_out, the squared norms of the output functions at every output node are
+   * computed by the kernel that forms the node and sent at its key, and an empty vector at the
+   * key for every child without an output node: the input of make_norm_reduce, which sums
+   * them up the tree into the norms of the outputs (as make_norm computes them from the
+   * result). No node is forwarded then. Needs results_via_slot() on a device.
    */
   template<typename T, mra::Dimension NDIM, typename FunctionSetA, typename FunctionSetB, typename FunctionSetOut,
            typename ProcMap = ttg::Void, typename DeviceMap = ttg::Void>
@@ -262,10 +269,20 @@ namespace mra{
                           const char* name = "gaxpy_indexed",
                           ProcMap procmap = {},
                           DeviceMap devicemap = {},
-                          bool forward = true)
+                          bool forward = true,
+                          std::optional<ttg::Edge<mra::Key<NDIM>, std::vector<T>>> normsq_out = std::nullopt)
   {
     using node_type = mra::FunctionsCompressedNode<T, NDIM>;
+    using normsq_type = std::vector<T>;
     const std::string sname(name);
+    const bool with_norms = normsq_out.has_value();
+    ttg::Edge<mra::Key<NDIM>, normsq_type> normsq_edge = with_norms ? *normsq_out : ttg::Edge<mra::Key<NDIM>, normsq_type>();
+    if (with_norms) forward = false; /* a forwarded node has no computed norms */
+#ifndef MRA_ENABLE_HOST
+    if (with_norms && !detail::results_via_slot()) {
+      throw std::runtime_error(sname + ": the norms of the outputs need results_via_slot()");
+    }
+#endif
     if (fnsA->num_groups() != 1 || fnsB->num_groups() != 1 || fnsOut->num_groups() != 1) {
       throw std::runtime_error(sname + ": the sets must be in one group");
     }
@@ -305,12 +322,12 @@ namespace mra{
     if (!mra::batching_enabled()) {
       throw std::runtime_error(sname + ": needs batching (the index maps are staged with a batch)");
     }
-    auto batch_pool = detail::shared_pool_registry<detail::GaxpyBatchArg<T, NDIM>>(max_batch_size);
+    auto batch_pool = detail::shared_pool_registry<detail::GaxpyIndexedBatchArg<T, NDIM>>(max_batch_size);
 #else  // MRA_ENABLE_HOST
     std::nullptr_t batch_pool = nullptr; // never used, only captured
 #endif // MRA_ENABLE_HOST
 
-    auto func = [K, scalarA, scalarB, batch_pool, maps, dev_maps, NA, NB, M, fwdA, fwdB](
+    auto func = [K, scalarA, scalarB, batch_pool, maps, dev_maps, NA, NB, M, fwdA, fwdB, with_norms](
               const mra::Key<NDIM>& key, const node_type& t1, const node_type& t2) -> TASKTYPE {
 #ifndef MRA_ENABLE_HOST
       auto sends = ttg::device::forward();
@@ -318,11 +335,13 @@ namespace mra{
       auto broadcast = [&]<std::size_t I>(std::vector<mra::Key<NDIM>>&& keys, node_type&& node) {
         sends.push_back(ttg::device::broadcast<I>(std::move(keys), std::move(node)));
       };
+      auto send_normsq = [&](normsq_type&& v) { sends.push_back(ttg::device::send<3>(key, std::move(v))); };
 #else
       auto send_out = [&]<typename S>(S&& o){ ttg::send<0>(key, std::forward<S>(o)); };
       auto broadcast = [&]<std::size_t I>(std::vector<mra::Key<NDIM>>&& keys, node_type&& node) {
         ttg::broadcast<I>(std::move(keys), std::move(node));
       };
+      auto send_normsq = [&](normsq_type&& v) { ttg::send<3>(key, std::move(v)); };
 #endif
       /* a drain node (no functions) on one side: no output continues below the parent; pass
        * the drain on to the children where the other operand continues */
@@ -361,6 +380,7 @@ namespace mra{
         for (size_type j = 0; j < M; ++j)
           for (int c = 0; c < Key<NDIM>::num_children(); ++c) o.set_child_leaf(j, c, leafA(j, c) && leafB(j, c));
         send_out(std::move(o));
+        if (with_norms) send_normsq(normsq_type{});
       } else if (fwdA && e2 && t2.is_all_child_leaf()) {
         send_out(t1);
       } else if (fwdB && e1 && t1.is_all_child_leaf()) {
@@ -381,8 +401,12 @@ namespace mra{
         auto t1_view = t1.coeffs().current_view();
         auto t2_view = t2.coeffs().current_view();
         auto out_view = o.coeffs().current_view();
+        /* the squared norms of the outputs, filled by the kernel through the batch's slot */
+        normsq_type normsq(with_norms ? M : 0);
+        T* normsq_ptr = with_norms ? normsq.data() : nullptr;
 #ifndef MRA_ENABLE_HOST
-        auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(t1_view, t2_view, out_view, M, o.coeffs(), n_nonzero);
+        auto batch = co_await ttg::device::coop<mra::Key<NDIM>>(t1_view, t2_view, out_view, M, o.coeffs(), n_nonzero,
+                                                                normsq_ptr);
         detail::submit_gaxpy_indexed_batch_leader<T, NDIM>(batch, *batch_pool, scalarA, scalarB, *dev_maps, K);
         /* as make_gaxpy: the members prepare their sends once the batch completed */
         MRA_WAIT_FINAL();
@@ -395,20 +419,28 @@ namespace mra{
           auto a = (ia >= 0) ? std::as_const(t1_view)(size_type(ia)) : DenseTensorView<const T, NDIM>(none, r.dims());
           auto b = (ib >= 0) ? std::as_const(t2_view)(size_type(ib)) : DenseTensorView<const T, NDIM>(none, r.dims());
           detail::gaxpy_kernel_impl<T, NDIM>(a, b, r, scalarA, scalarB);
+          if (normsq_ptr) {
+            T sq = T(0);
+            for (size_type e = 0; e < r.size(); ++e) sq += r[e]*r[e];
+            normsq_ptr[j] = sq;
+          }
         }
 #endif
         send_out(std::move(o));
+        if (with_norms) send_normsq(std::move(normsq));
       }
 
       /* the children: balance where one operand ends and an output continues; drain the
        * operand that continues where no output does */
       std::vector<mra::Key<NDIM>> empty1, empty2, drain_1, drain_2;
+      size_type missing = 0; // children without an output node
       for (auto child : children(key)) {
         const int c = child.childindex();
         const bool cont1 = !t1.is_all_child_leaf(child), cont2 = !t2.is_all_child_leaf(child);
-        if (!cont1 && !cont2) continue;
         bool live = false;
         for (size_type j = 0; j < M && !live; ++j) live = !(leafA(j, c) && leafB(j, c));
+        if (!live) ++missing;
+        if (!cont1 && !cont2) continue;
         if (live) {
           if (!cont1) empty1.push_back(child);
           if (!cont2) empty2.push_back(child);
@@ -422,6 +454,9 @@ namespace mra{
       if (!empty2.empty()) broadcast.template operator()<2>(std::move(empty2), node_type(key, NB));
       if (!drain_1.empty()) broadcast.template operator()<1>(std::move(drain_1), node_type(key));
       if (!drain_2.empty()) broadcast.template operator()<2>(std::move(drain_2), node_type(key));
+      /* the reduction at this key expects one contribution per child: none comes from a
+       * child without an output node */
+      if (with_norms) for (size_type i = 0; i < missing; ++i) send_normsq(normsq_type{});
       } // not drained
 #ifndef MRA_ENABLE_HOST
       co_await std::move(sends);
@@ -430,9 +465,9 @@ namespace mra{
 
     auto tt = ttg::make_tt<Space>(std::move(func),
                                   ttg::edges(ttg::fuse(S1, in1), ttg::fuse(S2, in2)),
-                                  ttg::edges(out, S1, S2), name,
+                                  ttg::edges(out, S1, S2, normsq_edge), name,
                                   {"in1", "in2"},
-                                  {"out", "S1", "S2"});
+                                  {"out", "S1", "S2", "normsq"});
     if constexpr (!std::is_same_v<ProcMap, ttg::Void>) tt->set_keymap(procmap);
     if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) tt->set_devicemap(devicemap);
 #ifndef MRA_ENABLE_HOST

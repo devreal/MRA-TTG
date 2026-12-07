@@ -12,6 +12,7 @@
 #include "mra/misc/types.h"
 #include "mra/misc/platform.h"
 #include "mra/misc/device_batch_pool.h"
+#include "mra/ops/functions.h"
 #include "mra/tensor/sparsity.h"
 #include "mra/tensor/tensorview.h"
 
@@ -247,14 +248,28 @@ namespace mra {
     }
 
     /**
+     * Per-member arguments of gaxpy_indexed_kernel_batched: GaxpyBatchArg and where the
+     * squared norms of R's functions go (nullptr: not computed), see make_gaxpy_indexed.
+     */
+    template <typename T, Dimension NDIM>
+    using GaxpyIndexedBatchArg = std::tuple<
+      SparseTensorView<T, NDIM+1>,   // A
+      SparseTensorView<T, NDIM+1>,   // B
+      SparseTensorView<T, NDIM+1>,   // R
+      size_type,                     // N: this member's function count
+      T*                             // squared norms of R's functions (N values, zero-filled), or nullptr
+    >;
+
+    /**
      * R_j = scalarA*A_{maps[j]} + scalarB*B_{maps[M+j]} for the non-zero functions j of each
      * member's R (make_gaxpy_indexed); a negative index stands for a zero operand. The maps are
-     * the same for every member (one TT), staged once per launch.
+     * the same for every member (one TT), staged once per launch. With a member's norms
+     * pointer, also the squared norm of each R_j.
      */
     template <typename T, Dimension NDIM>
     LAUNCH_BOUNDS(MAX_THREADS_PER_BLOCK)
     GLOBALSCOPE void gaxpy_indexed_kernel_batched(
-      GaxpyBatchArg<T, NDIM>* args,     // device ptr, size == num_members
+      GaxpyIndexedBatchArg<T, NDIM>* args, // device ptr, size == num_members
       const size_type* member_offsets,  // device ptr, size == num_members+1
       size_type num_members,
       size_type total_nonzero,
@@ -267,6 +282,7 @@ namespace mra {
       SHARED size_type local_pos;
       SHARED DenseTensorView<const T, NDIM> nodeA, nodeB;
       SHARED DenseTensorView<T, NDIM> nodeR;
+      SHARED T normsq;
       for (size_type pos = blockIdx.x; pos < total_nonzero; pos += gridDim.x) {
         if (is_team_lead()) {
           member = find_member_for_pos(member_offsets, num_members, pos, &local_pos);
@@ -291,6 +307,12 @@ namespace mra {
         }
         SYNCTHREADS();
         gaxpy_kernel_impl<T, NDIM>(nodeA, nodeB, nodeR, scalarA, scalarB);
+        if (T* nsq = std::get<4>(arg); nsq != nullptr) {
+          SYNCTHREADS(); // R_j is complete
+          sumabssq(nodeR, &normsq);
+          SYNCTHREADS();
+          if (is_team_lead()) nsq[j] = normsq;
+        }
         SYNCTHREADS(); // shared state is rewritten by the next position
       }
     }
@@ -298,7 +320,7 @@ namespace mra {
     /// launches gaxpy_indexed_kernel_batched (see submit_gaxpy_indexed_batch_leader)
     template <typename T, Dimension NDIM>
     void launch_gaxpy_indexed_kernel_batched(
-      GaxpyBatchArg<T, NDIM>* args,
+      GaxpyIndexedBatchArg<T, NDIM>* args,
       const size_type* member_offsets,
       size_type num_members,
       size_type total_nonzero,
@@ -322,18 +344,20 @@ namespace mra {
     /**
      * The batch leader of make_gaxpy_indexed: as submit_gaxpy_batch_leader, with the maps
      * (ia then ib, M entries each, negative for none) staged once after the members'
-     * sparsity bytes, where the kernel reads them. Every member's output has M functions.
+     * sparsity bytes, where the kernel reads them. Every member's output has M functions. A
+     * member's squared norms (get<6>, host memory of M values, or nullptr) are written through
+     * the slot's results (results_via_slot(), required then).
      */
     template <typename T, Dimension NDIM, typename BatchView>
     void submit_gaxpy_indexed_batch_leader(
       BatchView& batch,
-      GroupedBatchPoolRegistry<GaxpyBatchArg<T, NDIM>>& registry,
+      GroupedBatchPoolRegistry<GaxpyIndexedBatchArg<T, NDIM>>& registry,
       const T scalarA,
       const T scalarB,
       const std::vector<std::int32_t>& maps,
       size_type K)
     {
-      using arg_t = GaxpyBatchArg<T, NDIM>;
+      using arg_t = GaxpyIndexedBatchArg<T, NDIM>;
       if (!batch.is_leader()) return;
       BatchRange batch_range("gaxpy_indexed", batch.size());
 
@@ -351,6 +375,10 @@ namespace mra {
       slot.extra_srcs.clear();
       slot.extra_sizes.clear();
 
+      bool with_norms = false;
+      for (std::size_t m = 0; m < nb && !with_norms; ++m) with_norms = (batch[m].template get<6>() != nullptr);
+      if (with_norms) pool.begin_results(slot, nb * (M * sizeof(T) + 16));
+
       const std::size_t maps_off = (nb * M + 7) & ~std::size_t(7);
       slot.sparsity.resize(maps_off + maps_bytes);
       std::memcpy(&slot.sparsity[maps_off], maps.data(), maps_bytes);
@@ -364,8 +392,10 @@ namespace mra {
         slot.extra_dsts.push_back(const_cast<T*>(m_out_tensor.buffer().device_ptr_on(device)));
         slot.extra_srcs.push_back(&slot.sparsity[off]);
         slot.extra_sizes.push_back(m_N);
+        T* m_normsq = batch[m].template get<6>();
+        T* dev_normsq = (m_normsq != nullptr) ? pool.add_result(slot, m_normsq, m_N, true) : nullptr;
         slot.args.emplace_back(batch[m].template get<0>(), batch[m].template get<1>(),
-                               batch[m].template get<2>(), m_N);
+                               batch[m].template get<2>(), m_N, dev_normsq);
         slot.offsets[m + 1] = slot.offsets[m] + batch[m].template get<5>();
       }
       const size_type total_nonzero = slot.offsets[nb];

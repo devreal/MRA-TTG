@@ -36,7 +36,7 @@ namespace mra {
   template void detail::launch_gaxpy_indexed_kernel_batched<
       double,
       3>(
-    detail::GaxpyBatchArg<double, 3>*,
+    detail::GaxpyIndexedBatchArg<double, 3>*,
     size_type const*,
     size_type,
     size_type,

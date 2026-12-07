@@ -170,6 +170,44 @@ namespace mra{
   } // namespace detail
 
   /**
+   * The reduction of make_norm: at every node of a tree, the squared norms of its functions
+   * arrive on `normsq` (std::vector<T>, empty for zero), together with one vector per child
+   * (the child's sum, or an empty one in place of a child without a node). They are summed
+   * and sent up to the parent; at the root, the norms (square roots) are sent on `result`.
+   * Host tasks only. For producers other than make_norm's compute task, e.g.
+   * make_gaxpy_indexed's normsq_out.
+   */
+  template <typename T, Dimension NDIM, typename FunctionSetT, typename ProcMap = ttg::Void>
+  auto make_norm_reduce(const std::shared_ptr<FunctionSetT>& fns,
+                        ttg::Edge<mra::Key<NDIM>, std::vector<T>> normsq,
+                        ttg::Edge<mra::Key<NDIM>, mra::DenseTensor<T, 1>> result,
+                        const std::string& name,
+                        ProcMap procmap = {}) {
+    using norm_vector_type = std::vector<T>;
+    static constexpr const int num_children = mra::Key<NDIM>::num_children();
+    auto reduce_fn = [fns](const mra::Key<NDIM>& key, norm_vector_type&& sum) {
+      if (key.level() == 0) {
+        const size_type N = fns->num_functions(key);
+        auto norms = mra::DenseTensor<T, 1>(N);
+        T* ptr = norms.buffer().host_ptr();
+        for (size_type j = 0; j < N; ++j) {
+          ptr[j] = sum.empty() ? T(0) : std::sqrt(sum[j]);
+        }
+        ttg::send<1>(key, std::move(norms));
+      } else {
+        ttg::send<0>(key.parent(), std::move(sum));
+      }
+    };
+    auto reduce_tt = ttg::make_tt(std::move(reduce_fn), ttg::edges(normsq), ttg::edges(normsq, result),
+                                  name + "-reduce", {"norms"}, {"parent", "result"});
+    reduce_tt->template set_input_reducer<0>([](norm_vector_type& a, const norm_vector_type& b) {
+      detail::add_normsq(a, b);
+    }, 1 + num_children);
+    if constexpr (!std::is_same_v<ProcMap, ttg::Void>) reduce_tt->set_keymap(procmap);
+    return reduce_tt;
+  }
+
+  /**
    * Compute the norms of a set of functions in compressed form. The squared norms
    * of every node are computed independently (and in parallel) by the compute task
    * and summed up the tree by a separate, host-side reduction task, which takes the
@@ -188,9 +226,7 @@ namespace mra{
                  const char* name = "norm",
                  ProcMap procmap = {},
                  DeviceMap devicemap = {}) {
-    using norm_tensor_type = mra::DenseTensor<T, 1>;
     using norm_vector_type = std::vector<T>;
-    static constexpr const int num_children = mra::Key<NDIM>::num_children();
     /* squared norms into the reduction at a key: one from the node itself, one per child */
     ttg::Edge<mra::Key<NDIM>, norm_vector_type> norm_e(std::string(name) + "-norms");
 
@@ -211,35 +247,11 @@ namespace mra{
     auto compute_tt = detail::make_norm_compute<T, NDIM>(fns, K, input, norm_e, std::string(name), enable_batching,
                                                          batch_pool, present_e, false);
 
-    /**
-     * Receives the sum of the squared norms of the node and its children (see the
-     * input reducer below) and sends it up to the parent, or, at the root, sends the
-     * norms out.
-     */
-    auto reduce_fn = [fns](const mra::Key<NDIM>& key, norm_vector_type&& normsq) {
-      if (key.level() == 0) {
-        const size_type N = fns->num_functions(key);
-        auto norms = norm_tensor_type(N);
-        T* ptr = norms.buffer().host_ptr();
-        for (size_type j = 0; j < N; ++j) {
-          ptr[j] = normsq.empty() ? T(0) : std::sqrt(normsq[j]);
-        }
-        ttg::send<1>(key, std::move(norms));
-      } else {
-        ttg::send<0>(key.parent(), std::move(normsq));
-      }
-    };
-
-    auto reduce_tt = ttg::make_tt(std::move(reduce_fn), ttg::edges(norm_e), ttg::edges(norm_e, result),
-                                  std::string(name) + "-reduce", {"norms"}, {"parent", "result"});
-    reduce_tt->template set_input_reducer<0>([](norm_vector_type& a, const norm_vector_type& b) {
-      detail::add_normsq(a, b);
-    }, 1 + num_children);
+    auto reduce_tt = make_norm_reduce<T, NDIM>(fns, norm_e, result, std::string(name), procmap);
 
     // set maps if provided
     if constexpr (!std::is_same_v<ProcMap, ttg::Void>) {
       compute_tt->set_keymap(procmap);
-      reduce_tt->set_keymap(procmap);
     }
     if constexpr (!std::is_same_v<DeviceMap, ttg::Void>) {
       compute_tt->set_devicemap(devicemap);
