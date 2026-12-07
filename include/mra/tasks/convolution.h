@@ -1985,11 +1985,39 @@ namespace mra {
          * slot (see submit_conv_chunk_works): resnorms is not needed on the device */
         const bool slot_results = detail::results_via_slot();
 
-        /* host work that grows with N, done here on the worker rather than after select(),
+        /* everything but the device addresses, here on the worker rather than after select(),
          * where the task body runs on the device's manager thread */
-        std::vector<T> screen = screen_factors(fns, key, N);
-        std::vector<detail::SparsityState> out_sparsity(N);
-        detail::sparsity_to_bytes(out.coeffs().sparsity(), out_sparsity.data(), N);
+        detail::ConvChunkWork<T, NDIM> work;
+        work.N = N;
+        work.tol = truncate_tol(key, thresh, cell_min_width, truncate_mode);
+        work.at = {true, level > 0};
+        work.screen = screen_factors(fns, key, N);
+        work.out_sparsity.resize(N);
+        detail::sparsity_to_bytes(out.coeffs().sparsity(), work.out_sparsity.data(), N);
+        work.out_nonzero = sparsity.count_nonzero();
+        work.contribs.resize(nc);
+        for (std::size_t j = 0; j < nc; ++j) {
+          auto& c = work.contribs[j];
+          const auto* src = sources[j];
+          c.n_nonzero = src->sparsity().count_nonzero();
+          if (!detail::conv_chunk_atomic()) {
+            /* only the scratch slots of the non-atomic launch need f's sparsity bytes */
+            SparsityInfo src_sparsity(N, SparsityInfo::InitType::AllZero);
+            for (size_type i = 0; i < N; ++i) {
+              if (src->sparsity().is_nonzero(i)) src_sparsity.set_nonzero(i);
+            }
+            c.sparsity.resize(N);
+            detail::sparsity_to_bytes(src_sparsity, c.sparsity.data(), N);
+          }
+        }
+        work.has_base = base_data;
+        work.has_norms = final_chunk;
+        if (final_chunk && slot_results) work.resnorms_host = resnorms.buffer().host_ptr();
+        /* the views of nothing: an absent accumulator, no slot norms (made once) */
+        static const auto empty_view = mra::FunctionsCompressedNode<T, NDIM>().coeffs().current_view();
+        static const auto no_norms_view = DenseTensor<T, 1>().current_view();
+        detail::rebind_view(work.empty_view, empty_view);
+        detail::rebind_view(work.no_norms, no_norms_view);
 
         auto input = ttg::device::Input(out.coeffs().buffer());
         for (const auto* src : sources) input.add(src->coeffs().buffer());
@@ -2007,51 +2035,21 @@ namespace mra {
           }
         }
 
+        /* only the device addresses are left (current_device_view: see there) */
         const auto device = ttg::device::current_device();
-        detail::ConvChunkWork<T, NDIM> work;
-        work.N = N;
-        work.tol = truncate_tol(key, thresh, cell_min_width, truncate_mode);
-        work.at = {true, level > 0};
-        work.screen = std::move(screen);
-        auto empty_node = mra::FunctionsCompressedNode<T, NDIM>();
-        detail::rebind_view(work.empty_view, empty_node.coeffs().current_view());
-        DenseTensor<T, 1> no_norms;
-        detail::rebind_view(work.no_norms, no_norms.current_view());
-        work.contribs.resize(nc);
         for (std::size_t j = 0; j < nc; ++j) {
           auto& c = work.contribs[j];
-          const auto* src = sources[j];
-          detail::rebind_view(c.f, src->coeffs().current_view());
+          detail::rebind_view(c.f, sources[j]->coeffs().current_device_view());
           c.transr = {res[j].dims[0]->R.current_view(), res[j].dims[1]->R.current_view(), res[j].dims[2]->R.current_view()};
           c.transs = {res[j].dims[0]->S.current_view(), res[j].dims[1]->S.current_view(), res[j].dims[2]->S.current_view()};
           detail::rebind_view(c.opnorms, detail::batch_opnorms(res[j].norms->current_view(), fns->global_offset(key)));
-          c.n_nonzero = src->sparsity().count_nonzero();
-          if (!detail::conv_chunk_atomic()) {
-            /* only the scratch slots of the non-atomic launch need f's sparsity bytes */
-            SparsityInfo src_sparsity(N, SparsityInfo::InitType::AllZero);
-            for (size_type i = 0; i < N; ++i) {
-              if (src->sparsity().is_nonzero(i)) src_sparsity.set_nonzero(i);
-            }
-            c.sparsity.resize(N);
-            detail::sparsity_to_bytes(src_sparsity, c.sparsity.data(), N);
-          }
         }
-        detail::rebind_view(work.out_view, out.coeffs().current_view());
-        work.out_sparsity = std::move(out_sparsity);
+        detail::rebind_view(work.out_view, out.coeffs().current_device_view());
         work.out_dev = const_cast<T*>(out.coeffs().buffer().device_ptr_on(device));
-        work.out_nonzero = sparsity.count_nonzero();
-        if (base_data) {
-          work.has_base = true;
-          detail::rebind_view(work.base_view, base->coeffs().current_view());
-        }
-        if (final_chunk) {
-          work.has_norms = true;
-          if (slot_results) {
-            work.resnorms_host = resnorms.buffer().host_ptr();
-          } else {
-            detail::rebind_view(work.resnorms_view, resnorms.current_view());
-            work.resnorms_dev = const_cast<T*>(resnorms.buffer().device_ptr_on(device));
-          }
+        if (base_data) detail::rebind_view(work.base_view, base->coeffs().current_device_view());
+        if (final_chunk && !slot_results) {
+          detail::rebind_view(work.resnorms_view, resnorms.current_view());
+          work.resnorms_dev = const_cast<T*>(resnorms.buffer().device_ptr_on(device));
         }
 
         if (enable_conv_batching) {

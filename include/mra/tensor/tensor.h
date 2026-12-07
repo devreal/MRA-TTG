@@ -242,6 +242,20 @@ namespace mra {
       return view_type(m_buffer.current_device_ptr(), m_dims);
     }
 
+    /**
+     * The view on the device of the running device task (after its select()), without
+     * current_view()'s update of the host copy's sparsity bytes: the device copy carries its
+     * own, and finding out whether the host copy is current means looking at every copy of
+     * the data, which adds up in batch leaders that run on the device's manager thread.
+     */
+    view_type current_device_view() {
+      return view_type(m_buffer.current_device_ptr(), m_dims);
+    }
+
+    const view_type current_device_view() const {
+      return view_type(m_buffer.current_device_ptr(), m_dims);
+    }
+
     /* returns a view for the current memory space */
     view_type view_on(const ttg::device::Device& device) {
       if (!m_buffer.is_current_on(device)) {
